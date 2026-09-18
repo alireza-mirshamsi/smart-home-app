@@ -23,15 +23,15 @@ pluginManagement {
         maven { url = uri("https://maven.aliyun.com/repository/google") }
 
         // ─── منابع رسمی (Fallback) ────────────────────────────────────
-        google {
-            content {
-                includeGroupByRegex("com\\.android.*")
-                includeGroupByRegex("com\\.google.*")
-                includeGroupByRegex("androidx.*")
-            }
-        }
-        gradlePluginPortal()
-        mavenCentral()
+        // google {
+        //     content {
+        //         includeGroupByRegex("com\\.android.*")
+        //         includeGroupByRegex("com\\.google.*")
+        //         includeGroupByRegex("androidx.*")
+        //     }
+        // }
+        // gradlePluginPortal()
+        // mavenCentral()
     }
 }
 

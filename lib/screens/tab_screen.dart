@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter/services.dart';
@@ -32,12 +33,181 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
   List<Map<String, String>> devices = [];
   bool _isLearning = false;
   bool _isReceiving = false;
+  bool _isTransmitting = false;
   StreamSubscription? _serialSubscription;
   Timer? _receiveTimer;
   final TextEditingController _deviceIdController = TextEditingController();
   String _selectedDeviceInfo = '61';
+  String _jsonReceiveBuffer = '';
+  int _hubPacketCounter = 0;
+
+  int? _parseNumber(String? raw) {
+    if (raw == null) return null;
+
+    final value = raw.trim();
+    if (value.isEmpty) return null;
+
+    if (value.startsWith("0x") || value.startsWith("0X")) {
+      return int.tryParse(value.substring(2), radix: 16);
+    }
+
+    final direct = int.tryParse(value);
+    if (direct != null) return direct;
+
+    final match = RegExp(r'\d+').firstMatch(value);
+    if (match != null) return int.tryParse(match.group(0)!);
+
+    return null;
+  }
+
+  bool _isSwitchDeviceCode(String code) {
+    return ["61", "62", "63", "64", "66"].contains(code);
+  }
+
+  // طبق فایل Excel:
+  // AIO=3, power meter=4, Sarlampi=5, Hub=7, Hub IR=9,
+  // Temp/Humidity=11, PIR/LDR=12, Smoke=13, Door=14,
+  // Switches=61/62/63/64/66
+  bool _isSupportedDeviceCode(String code) {
+    return [
+      "3",
+      "4",
+      "5",
+      "7",
+      "9",
+      "11",
+      "12",
+      "13",
+      "14",
+      "61",
+      "62",
+      "63",
+      "64",
+      "66",
+    ].contains(code);
+  }
+
+  int? _readIntField(Map<String, dynamic> data, String key) {
+    final value = data[key];
+    if (value == null) return null;
+
+    if (value is int) return value;
+    if (value is double) return value.toInt();
+
+    return _parseNumber(value.toString());
+  }
+
+  bool _isValidLearnPacketForDevice({
+    required String deviceCode,
+    required int? mode,
+  }) {
+    if (!_isSupportedDeviceCode(deviceCode)) return false;
+
+    // اگر firmware در پیام learn فیلد mode را نفرستاد، فقط بر اساس deviceCode معتبر
+    // تصمیم می‌گیریم تا شناسایی دستگاه‌های قدیمی‌تر هم از کار نیفتد.
+    if (mode == null) return true;
+
+    // طبق sheet tx mode:
+    // 5=PIR, 6=presence, 7=LDR, 8=temp/humidity, 9=temp float,
+    // 10=smoke, 11=relays, 12=IR data, 14=power, 15=door.
+    if (_isSwitchDeviceCode(deviceCode)) {
+      return mode == 11;
+    }
+
+    switch (deviceCode) {
+      case "3": // AIO
+        return true;
+      case "4": // power meter
+        return mode == 14;
+      case "5": // Sarlampi behaves like a relay device
+        return mode == 11;
+      case "7": // Hub
+        return mode == 1 || mode == 2 || mode == 3 || mode == 4;
+      case "9": // Hub IR
+        return mode == 12;
+      case "11": // Temp & humidity
+        return mode == 8 || mode == 9;
+      case "12": // PIR & LDR
+        return mode == 5 || mode == 6 || mode == 7;
+      case "13": // Smoke
+        return mode == 10;
+      case "14": // Door sensor
+        return mode == 15;
+      default:
+        return false;
+    }
+  }
+
+  int _poleCountFromDeviceCode(String code) {
+    switch (code) {
+      case "61":
+        return 1;
+      case "62":
+        return 2;
+      case "63":
+        return 3;
+      case "64":
+        return 4;
+      case "66":
+        return 6;
+      default:
+        return 1;
+    }
+  }
+
+  Map<String, String>? _deviceDataFromCode({
+    required String deviceCode,
+    required String receivedDeviceId,
+  }) {
+    if (!_isSupportedDeviceCode(deviceCode)) {
+      debugPrint("کد دستگاه طبق Excel پشتیبانی نمی‌شود: $deviceCode");
+      return null;
+    }
+
+    final selected = _deviceTypes.firstWhere(
+      (device) => device["value"] == deviceCode,
+    );
+
+    final Map<String, String> deviceData = {
+      "name": selected["name"]!,
+      "deviceId": receivedDeviceId,
+      "image": selected["image"]!,
+      "deviceInfo": deviceCode,
+    };
+
+    if (_isSwitchDeviceCode(deviceCode)) {
+      deviceData["poleCount"] = _poleCountFromDeviceCode(deviceCode).toString();
+    }
+
+    // طبق کد فعلی پروژه، سرلامپی دو خروجی دارد.
+    if (deviceCode == "5") {
+      deviceData["poleCount"] = "2";
+    }
+
+    return deviceData;
+  }
+
+  int? _getSavedHubUid() {
+    final savedDevices = Provider.of<DeviceProvider>(
+      context,
+      listen: false,
+    ).getDevices(widget.itemName);
+
+    for (final device in savedDevices) {
+      if (device["deviceInfo"] == "7") {
+        final hubUid = _parseNumber(device["deviceId"]);
+        if (hubUid != null && hubUid > 0 && hubUid <= 0xFFFF) {
+          return hubUid;
+        }
+      }
+    }
+
+    return null;
+  }
 
   final List<Map<String, String>> _deviceTypes = [
+    {'value': '3', 'name': 'AIO', 'image': 'assets/unknown-device.jpg'},
+    {'value': '4', 'name': 'پاور متر', 'image': 'assets/unknown-device.jpg'},
     {'value': '61', 'name': 'کلید لمسی 1 پل', 'image': 'assets/1-pol.png'},
     {'value': '62', 'name': 'کلید لمسی 2 پل', 'image': 'assets/2-pol.png'},
     {'value': '63', 'name': 'کلید لمسی 3 پل', 'image': 'assets/3-pol.png'},
@@ -88,28 +258,47 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
 
   void _setupSerialListener() {
     _serialSubscription?.cancel();
+
     _serialSubscription = _serialService.getSerialMessages().listen((event) {
-      receivedBytesBuffer.addAll(event);
-      int endIndex = receivedBytesBuffer.indexOf(0x46);
-      if (endIndex != -1) {
-        int startIndex = receivedBytesBuffer.lastIndexOf(0x23, endIndex);
-        if (startIndex != -1) {
-          String message = utf8
-              .decode(receivedBytesBuffer.sublist(startIndex, endIndex + 1))
+      try {
+        final chunk = utf8.decode(List<int>.from(event), allowMalformed: true);
+
+        _jsonReceiveBuffer += chunk;
+
+        while (true) {
+          final startIndex = _jsonReceiveBuffer.indexOf('{');
+          final endIndex = _jsonReceiveBuffer.indexOf('}', startIndex + 1);
+
+          if (startIndex == -1 || endIndex == -1) {
+            if (startIndex == -1 && _jsonReceiveBuffer.length > 2000) {
+              _jsonReceiveBuffer = '';
+            }
+            break;
+          }
+
+          final jsonMessage = _jsonReceiveBuffer
+              .substring(startIndex, endIndex + 1)
               .trim();
-          receivedBytesBuffer.removeRange(0, endIndex + 1);
-          debugPrint("پیام دریافتی (TabScreen): $message");
+
+          _jsonReceiveBuffer = _jsonReceiveBuffer.substring(endIndex + 1);
+
+          if (jsonMessage.isEmpty) continue;
+
+          debugPrint("پیام JSON دریافتی (TabScreen): $jsonMessage");
+
+          if (!mounted) return;
+
           setState(() {
-            receivedMessages.add(message);
-            if (_isTemperatureHumidityMessage(message)) {
-              _processTemperatureHumidityMessage(message);
-            } else if (_isReceiving) {
-              _processReceivedMessageForReceiver(message);
-            } else {
-              _processReceivedMessage(message);
+            receivedMessages.add(jsonMessage);
+            if (receivedMessages.length > 20) {
+              receivedMessages.removeAt(0);
             }
           });
+
+          _processReceivedMessage(jsonMessage);
         }
+      } catch (e) {
+        debugPrint("خطا در دریافت سریال TabScreen: $e");
       }
     });
   }
@@ -125,6 +314,96 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     }
 
     return false;
+  }
+
+  Future<bool> _sendHubDirectCommand({
+    required int mode,
+    required int state1,
+    int state2 = 0,
+  }) async {
+    final connectionProvider = Provider.of<ConnectionProvider>(
+      context,
+      listen: false,
+    );
+
+    if (!connectionProvider.isConnected) {
+      await _checkAndConnectToDevice();
+
+      final isConnectedAfterReconnect = Provider.of<ConnectionProvider>(
+        context,
+        listen: false,
+      ).isConnected;
+
+      if (!isConnectedAfterReconnect) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text("لطفاً ابتدا دستگاه را متصل کنید")),
+          );
+        }
+        return false;
+      }
+    }
+
+    final int? hubUid = _getSavedHubUid();
+
+    if (hubUid == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              "UID هاب اصلی پیدا نشد. ابتدا هاب اصلی را دستی اضافه کنید.",
+            ),
+          ),
+        );
+      }
+      return false;
+    }
+
+    final List<int> packet = List<int>.filled(30, 0);
+
+    _hubPacketCounter = (_hubPacketCounter + 1) & 0xFF;
+
+    packet[0] = 0x07; // source_dev: اپ/هاب
+    packet[1] = 0x07; // dest_dev: هاب اصلی
+
+    packet[2] = 0x00; // Sender UID High
+    packet[3] = 0x00; // Sender UID Low
+
+    packet[4] = (hubUid >> 8) & 0xFF; // Dest UID High
+    packet[5] = hubUid & 0xFF; // Dest UID Low
+
+    packet[6] = _hubPacketCounter; // packet_id
+    packet[7] = 0x23; // '#'
+    packet[8] = 0x00; // repeat_num
+    packet[9] = mode & 0xFF; // mode
+
+    packet[10] = (state1 >> 8) & 0xFF;
+    packet[11] = state1 & 0xFF;
+
+    packet[12] = (state2 >> 8) & 0xFF;
+    packet[13] = state2 & 0xFF;
+
+    final Uint8List bytesToSend = Uint8List.fromList([
+      ...packet,
+      0x0A, // '\n'
+      0x0D, // '\r' طبق CDC_Receive_FS شما، آخرین بایت باید \r باشد
+    ]);
+
+    final String debugHex = bytesToSend
+        .map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase())
+        .join(' ');
+
+    debugPrint("Hub direct packet: $debugHex");
+
+    final bool sent = await _serialService.writeBytes(bytesToSend);
+
+    if (!sent && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("ارسال دستور به هاب ناموفق بود")),
+      );
+    }
+
+    return sent;
   }
 
   Future<void> _loadDevicesFromHive() async {
@@ -239,281 +518,104 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
   }
 
   void _processReceivedMessage(String message) {
-    RegExp regex = RegExp(r"#(\d+)A(\d+)B(\d+)C(\d+)D(\d+)E(\d+)F");
-    Match? match = regex.firstMatch(message);
-    if (match != null) {
-      String stateCode = match.group(1)!;
-      String buttonCode = match.group(2)!;
-      String deviceInfo = match.group(3)!;
-      String receivedDeviceId = match.group(4)!;
+    try {
+      final Map<String, dynamic> data = jsonDecode(message.trim());
 
-      bool deviceExists = Provider.of<DeviceProvider>(context, listen: false)
+      final String deviceCode = data["hub"]?.toString() ?? "";
+      final String receivedDeviceId = data["uid"]?.toString() ?? "";
+
+      if (deviceCode.isEmpty || receivedDeviceId.isEmpty) {
+        debugPrint("JSON ناقص است: $message");
+        return;
+      }
+
+      final deviceProvider = Provider.of<DeviceProvider>(
+        context,
+        listen: false,
+      );
+
+      final bool deviceExists = deviceProvider
           .getDevices(widget.itemName)
           .any((device) => device["deviceId"] == receivedDeviceId);
 
-      if (_isLearning && !deviceExists) {
-        String deviceName;
-        String deviceImage;
-        Map<String, String> deviceData;
+      if ((_isLearning || _isReceiving) && !deviceExists) {
+        final int? mode = _readIntField(data, "mode");
 
-        // سنسورها و دستگاه‌های ویژه
-        if (["12", "13", "14", "5", "9", "7"].contains(deviceInfo)) {
-          switch (deviceInfo) {
-            case "12":
-              deviceName = "تشخیص حرکت";
-              deviceImage = "assets/motion-sensor.png";
-              break;
-            case "13":
-              deviceName = "سنسور دود";
-              deviceImage = "assets/smoke-sensor.png";
-              break;
-            case "14":
-              deviceName = "سنسور در و پنجره";
-              deviceImage = "assets/door-window-sensor.png";
-              break;
-            // case "11":
-            //   deviceName = "سنسور دما و رطوبت";
-            //   deviceImage = "assets/temp-humidity-sensor.jpg";
-            //   break;
-            case "5":
-              deviceName = "سر لامپی";
-              deviceImage = "assets/lamp-head.jpg";
-              break;
-            case "9":
-              deviceName = "هاب IR";
-              deviceImage = "assets/hub-IR.png";
-              break;
-            case "7":
-              deviceName = "هاب اصلی";
-              deviceImage = "assets/unknown-device.jpg";
-              break;
-            default:
-              deviceName = "دستگاه ناشناخته";
-              deviceImage = "assets/unknown-device.jpg";
-              break;
-          }
-          if (deviceInfo == "5") {
-            deviceData = {
-              "name": deviceName,
-              "deviceId": deviceId,
-              "image": deviceImage,
-              "deviceInfo": deviceInfo,
-              "poleCount": "2",
-            };
-          } else {
-            deviceData = {
-              "name": deviceName,
-              "deviceId": deviceId,
-              "image": deviceImage,
-              "deviceInfo": deviceInfo,
-            };
-          }
-        } else {
-          int poleCount = 0;
-          switch (deviceInfo) {
-            case "66":
-              deviceName = "کلید لمسی 6 پل";
-              deviceImage = "assets/6-pol.png";
-              poleCount = 6;
-              break;
-            case "64":
-              deviceName = "کلید لمسی 4 پل";
-              deviceImage = "assets/4-pol.png";
-              poleCount = 4;
-              break;
-            case "63":
-              deviceName = "کلید لمسی 3 پل";
-              deviceImage = "assets/3-pol.png";
-              poleCount = 3;
-              break;
-            case "62":
-              deviceName = "کلید لمسی 2 پل";
-              deviceImage = "assets/2-pol.png";
-              poleCount = 2;
-              break;
-            case "61":
-              deviceName = "کلید لمسی 1 پل";
-              deviceImage = "assets/1-pol.png";
-              poleCount = 1;
-              break;
-            default:
-              deviceName = "دستگاه ناشناخته";
-              deviceImage = "assets/1-pol.png";
-              poleCount = 1;
-              break;
-          }
-          deviceData = {
-            "name": deviceName,
-            "deviceId": receivedDeviceId,
-            "image": deviceImage,
-            "poleCount": poleCount.toString(),
-            "deviceInfo": deviceInfo,
-          };
-        }
-
-        setState(() {
-          deviceId = receivedDeviceId;
-          Provider.of<DeviceProvider>(
-            context,
-            listen: false,
-          ).addDevice(deviceData, widget.itemName);
-        });
-      } else if (!_isLearning &&
-          !["12", "13", "14", "5", "9", "7"].contains(deviceInfo)) {
-        // فقط برای کلیدهای لمسی وضعیت به‌روزرسانی شود
-        bool newState = stateCode == "1";
-        int relayNumber = int.parse(buttonCode);
-        Provider.of<DeviceProvider>(
-          context,
-          listen: false,
-        ).updateButtonStatesFromString(receivedDeviceId, stateCode);
-        debugPrint(
-          "وضعیت تاچ به‌روزرسانی شد: $receivedDeviceId, رله $relayNumber, حالت $newState",
-        );
-      } else if (deviceExists) {
-        debugPrint(
-          "Device with ID $receivedDeviceId already exists, skipping addition.",
-        );
-      }
-    }
-  }
-
-  void _processReceivedMessageForReceiver(String message) {
-    RegExp regex = RegExp(r"#(\d+)A(\d+)B(\d+)C(\d+)D([^E]+)E(\d+)F");
-    Match? match = regex.firstMatch(message);
-    if (match != null) {
-      String stateCode = match.group(1)!;
-      String deviceInfo = match.group(3)!;
-      String receivedDeviceId = match.group(4)!;
-
-      bool deviceExists = Provider.of<DeviceProvider>(context, listen: false)
-          .getDevices(widget.itemName)
-          .any((device) => device["deviceId"] == receivedDeviceId);
-
-      String deviceName;
-      String deviceImage;
-      Map<String, String> deviceData;
-      int poleCount = 0;
-
-      // سنسورها و دستگاه‌های ویژه
-      if (["12", "13", "14", "5", "9", "7"].contains(deviceInfo)) {
-        switch (deviceInfo) {
-          case "12":
-            deviceName = "تشخیص حرکت";
-            deviceImage = "assets/motion-sensor.png";
-            break;
-          case "13":
-            deviceName = "سنسور دود";
-            deviceImage = "assets/smoke-sensor.png";
-            break;
-          case "14":
-            deviceName = "سنسور در و پنجره";
-            deviceImage = "assets/door-window-sensor.png";
-            break;
-          // case "11":
-          //   deviceName = "سنسور دما و رطوبت";
-          //   deviceImage = "assets/temp-humidity-sensor.jpg";
-          //   break;
-          case "5":
-            deviceName = "سر لامپی";
-            deviceImage = "assets/lamp-head.jpg";
-            break;
-          case "9":
-            deviceName = "هاب IR";
-            deviceImage = "assets/hub-IR.png";
-            break;
-          case "7":
-            deviceName = "هاب اصلی";
-            deviceImage = "assets/unknown-device.jpg";
-            break;
-          default:
-            deviceName = "دستگاه ناشناخته";
-            deviceImage = "assets/unknown-device.jpg";
-            break;
-        }
-        if (deviceInfo == "5") {
-          deviceData = {
-            "name": deviceName,
-            "deviceId": deviceId,
-            "image": deviceImage,
-            "deviceInfo": deviceInfo,
-            "poleCount": "2",
-          };
-        } else {
-          deviceData = {
-            "name": deviceName,
-            "deviceId": deviceId,
-            "image": deviceImage,
-            "deviceInfo": deviceInfo,
-          };
-        }
-      } else {
-        switch (deviceInfo) {
-          case "66":
-            deviceName = "کلید لمسی 6 پل";
-            deviceImage = "assets/6-pol.png";
-            poleCount = 6;
-            break;
-          case "64":
-            deviceName = "کلید لمسی 4 پل";
-            deviceImage = "assets/4-pol.png";
-            poleCount = 4;
-            break;
-          case "63":
-            deviceName = "کلید لمسی 3 پل";
-            deviceImage = "assets/3-pol.png";
-            poleCount = 3;
-            break;
-          case "62":
-            deviceName = "کلید لمسی 2 پل";
-            deviceImage = "assets/2-pol.png";
-            poleCount = 2;
-            break;
-          case "61":
-            deviceName = "کلید لمسی 1 پل";
-            deviceImage = "assets/1-pol.png";
-            poleCount = 1;
-            break;
-          default:
-            deviceName = "دستگاه ناشناخته";
-            deviceImage = "assets/1-pol.png";
-            poleCount = 1;
-            break;
-        }
-        deviceData = {
-          "name": deviceName,
-          "deviceId": receivedDeviceId,
-          "image": deviceImage,
-          "poleCount": poleCount.toString(),
-          "deviceInfo": deviceInfo,
-        };
-      }
-
-      if (!deviceExists) {
-        setState(() {
-          deviceId = receivedDeviceId;
-          Provider.of<DeviceProvider>(
-            context,
-            listen: false,
-          ).addDevice(deviceData, widget.itemName);
+        if (!_isSupportedDeviceCode(deviceCode)) {
           debugPrint(
-            "Device added in receiving mode: $deviceName with ID ${deviceData["deviceId"]}",
+            "دستگاه اضافه نشد؛ کد hub طبق Excel پشتیبانی نمی‌شود: $deviceCode",
           );
-        });
-      } else {
-        debugPrint("Device with ID $receivedDeviceId already exists.");
+        } else if (!_isValidLearnPacketForDevice(
+          deviceCode: deviceCode,
+          mode: mode,
+        )) {
+          debugPrint(
+            "دستگاه اضافه نشد؛ mode=$mode برای deviceCode=$deviceCode طبق Excel معتبر نیست.",
+          );
+        } else {
+          final Map<String, String>? deviceData = _deviceDataFromCode(
+            deviceCode: deviceCode,
+            receivedDeviceId: receivedDeviceId,
+          );
+
+          if (deviceData != null) {
+            deviceProvider.addDevice(deviceData, widget.itemName);
+
+            debugPrint(
+              "Device added: ${deviceData["name"]} | ID=$receivedDeviceId | code=$deviceCode | mode=$mode",
+            );
+
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    'دستگاه ${deviceData["name"]} با ID $receivedDeviceId اضافه شد',
+                  ),
+                ),
+              );
+            }
+          }
+        }
       }
 
-      // فقط برای کلیدهای لمسی وضعیت به‌روزرسانی شود
-      if (!["12", "13", "14", "5", "9", "7"].contains(deviceInfo)) {
-        Provider.of<DeviceProvider>(
-          context,
-          listen: false,
-        ).updateButtonStatesFromString(receivedDeviceId, stateCode);
+      if (deviceCode == "11") {
+        final double? temperature = double.tryParse(data["ON_OFF"].toString());
+        final double? humidity = double.tryParse(data["relay"].toString());
+
+        if (temperature != null && humidity != null) {
+          deviceProvider.updateTemperatureHumidity(
+            receivedDeviceId,
+            temperature,
+            humidity,
+          );
+
+          debugPrint(
+            "دما و رطوبت به‌روزرسانی شد: $receivedDeviceId => $temperature°C, $humidity%",
+          );
+        }
+
+        return;
+      }
+
+      if (_isSwitchDeviceCode(deviceCode) && data.containsKey("ON_OFF")) {
+        final int onOffValue = data["ON_OFF"] is int
+            ? data["ON_OFF"]
+            : int.tryParse(data["ON_OFF"].toString()) ?? 0;
+
+        final String binaryState = onOffValue.toRadixString(2).padLeft(8, '0');
+
+        deviceProvider.updateButtonStatesFromString(
+          receivedDeviceId,
+          binaryState,
+        );
+
         debugPrint(
-          "وضعیت تاچ‌ها به‌روزرسانی شد: $receivedDeviceId, حالت‌ها $stateCode",
+          "وضعیت کلید آپدیت شد: ID=$receivedDeviceId | ON_OFF=$onOffValue | $binaryState",
         );
       }
+    } catch (e) {
+      debugPrint("خطا در پردازش پیام JSON: $e");
+      debugPrint("پیام نامعتبر: $message");
     }
   }
 
@@ -535,48 +637,120 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     });
   }
 
-  _sendLearnCommand() async {
-    final connectionProvider = Provider.of<ConnectionProvider>(
-      context,
-      listen: false,
-    );
-    if (!connectionProvider.isConnected) {
-      await _checkAndConnectToDevice();
-      if (!connectionProvider.isConnected) {
+  Future<void> _sendLearnCommand() async {
+    if (_isLearning || _isReceiving || _isTransmitting) {
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("لطفاً ابتدا دستگاه را متصل کنید")),
+          const SnackBar(
+            content: Text("فرآیند شناسایی، دریافت یا ارسال در حال انجام است"),
+          ),
         );
-        return;
       }
+      return;
     }
 
-    String command = "LEARN\r";
-    bool isMessageSent = await _serialService.write(command);
-    debugPrint("Is LEARN Command Sent: $isMessageSent");
-    if (!isMessageSent) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("ارسال دستور LEARN ناموفق بود")),
-      );
-    } else {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text("دستگاه در حال شناسایی...")));
-      setState(() {
-        _isLearning = true;
-      });
-      await Future.delayed(const Duration(seconds: 5), () {
-        setState(() {
-          _isLearning = false;
-        });
-        debugPrint("LEARN mode disabled");
-      });
-    }
+    // طبق فایل MODES:
+    // RX mode 7 = go to learn rx
+    // state1 = 1 برای one way learn
+    // state1 = 2 برای two way learn
+    //
+    // برای دکمه «افزودن دستگاه» حالت two way مناسب‌تر است؛
+    // یعنی هاب ابتدا وارد Learn RX می‌شود و بعد از دریافت دستگاه، Learn TX را هم انجام می‌دهد.
+    const int learnRxMode = 7;
+    const int twoWayLearn = 2;
+
+    final bool isMessageSent = await _sendHubDirectCommand(
+      mode: learnRxMode,
+      state1: twoWayLearn,
+      state2: 0,
+    );
+
+    debugPrint("Is LEARN RX Command Sent: $isMessageSent");
+
+    if (!isMessageSent || !mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text("هاب وارد حالت شناسایی دستگاه شد...")),
+    );
+
+    setState(() {
+      _isLearning = true;
+    });
+
+    await Future.delayed(const Duration(seconds: 30));
+
+    if (!mounted) return;
+
+    setState(() {
+      _isLearning = false;
+    });
+
+    debugPrint("LEARN RX mode disabled");
   }
 
-  _sendTransCommand() async {
-    String command = "TRANS\r";
-    bool isMessageSent = await _serialService.write(command);
-    debugPrint("Is TRANS Command Sent: $isMessageSent");
+  Future<void> _sendTransCommand() async {
+    if (_isLearning || _isReceiving || _isTransmitting) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("فرآیند شناسایی، دریافت یا ارسال در حال انجام است"),
+          ),
+        );
+      }
+      return;
+    }
+
+    // طبق فایل MODES:
+    // RX mode 11 = go to learn tx
+    // state1 = 1 برای one way learn
+    // state1 = 2 برای two way learn
+    //
+    // وقتی کاربر روی کلید فیزیکی، حالت Learn را فعال می‌کند و در اپ دکمه Trans را می‌زند،
+    // اگر state1 فقط 1 باشد، هاب فقط TX انجام می‌دهد و اپ لزوماً پیامی برای اضافه‌کردن دستگاه دریافت نمی‌کند.
+    // بنابراین برای اضافه‌شدن خودکار دستگاه، Trans را به صورت two way می‌فرستیم:
+    // اول TX برای یاد دادن هاب به دستگاه، بعد RX برای گرفتن uid/deviceCode از دستگاه.
+    const int learnTxMode = 11;
+    const int twoWayLearn = 2;
+
+    if (!mounted) return;
+
+    setState(() {
+      _isTransmitting = true;
+      _isReceiving = true;
+    });
+
+    try {
+      final bool isMessageSent = await _sendHubDirectCommand(
+        mode: learnTxMode,
+        state1: twoWayLearn,
+        state2: 0,
+      );
+
+      debugPrint("Is LEARN TX + RX / TRANS Command Sent: $isMessageSent");
+
+      if (!isMessageSent || !mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            "هاب وارد حالت Trans شد؛ حالا پیام دستگاه برای اضافه‌شدن دریافت می‌شود...",
+          ),
+        ),
+      );
+
+      await Future.delayed(const Duration(seconds: 30));
+
+      if (!mounted) return;
+
+      debugPrint("LEARN TX + RX / TRANS mode disabled");
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isTransmitting = false;
+          _isReceiving = false;
+        });
+      }
+    }
   }
 
   _sendClearCommand() async {
@@ -875,8 +1049,17 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     Map<String, String> deviceData;
 
     // ایجاد deviceData بر اساس نوع دستگاه
-    if (["12", "13", "14", "9", "7"].contains(_selectedDeviceInfo)) {
-      // سنسورها و دستگاه‌های ویژه
+    if ([
+      "3",
+      "4",
+      "7",
+      "9",
+      "11",
+      "12",
+      "13",
+      "14",
+    ].contains(_selectedDeviceInfo)) {
+      // سنسورها و دستگاه‌های ویژه طبق Excel
       deviceData = {
         "name": deviceName,
         "deviceId": inputDeviceId,
@@ -1306,8 +1489,10 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
               ),
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _isLearning || _isReceiving ? null : _sendLearnCommand,
-        backgroundColor: _isLearning || _isReceiving
+        onPressed: _isLearning || _isReceiving || _isTransmitting
+            ? null
+            : _sendLearnCommand,
+        backgroundColor: _isLearning || _isReceiving || _isTransmitting
             ? Colors.grey
             : Colors.amber,
         shape: RoundedRectangleBorder(
@@ -1315,7 +1500,7 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
         ),
         label: Row(
           children: [
-            if (_isLearning)
+            if (_isLearning || _isTransmitting)
               const SizedBox(
                 width: 16,
                 height: 16,
@@ -1326,7 +1511,9 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
               ),
             const SizedBox(width: 8),
             Text(
-              _isLearning ? "در حال شناسایی..." : "افزودن دستگاه",
+              _isTransmitting
+                  ? "در حال Trans..."
+                  : (_isLearning ? "در حال شناسایی..." : "افزودن دستگاه"),
               style: const TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.bold,
@@ -1336,7 +1523,7 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
           ],
         ),
         icon: Icon(
-          _isLearning ? Icons.hourglass_empty : Icons.add,
+          _isLearning || _isTransmitting ? Icons.hourglass_empty : Icons.add,
           color: Colors.black,
         ),
         elevation: 6,

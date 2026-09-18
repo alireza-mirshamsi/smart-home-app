@@ -466,580 +466,64 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final connectionProvider = Provider.of<ConnectionProvider>(context);
     final deviceProvider = Provider.of<DeviceProvider>(context);
     final themeProvider = Provider.of<ThemeProvider>(context);
-    final screenWidth = MediaQuery.of(context).size.width;
-    final screenHeight = MediaQuery.of(context).size.height;
-    final isTablet = screenWidth > 600;
+
+    final isMobile = AppBreakpoints.isMobile(context);
+    final isDesktop = AppBreakpoints.isDesktop(context);
+
+    final int totalDevices = deviceProvider.getTotalDevices();
+    final bool isConnected = connectionProvider.isConnected;
 
     return SafeArea(
-      child: Column(
-        children: [
-          Padding(
-            padding: EdgeInsets.symmetric(horizontal: isTablet ? 24.0 : 16.0),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Image.asset(
-                  'assets/icons/icon.png',
-                  width: isTablet ? 80 : 120,
-                  height: isTablet ? 80 : 120,
-                ),
-                Row(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final double maxContentWidth = isDesktop ? 900 : double.infinity;
+          final EdgeInsets pagePadding = AppBreakpoints.pagePadding(context);
+
+          return Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxContentWidth),
+              child: SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                padding: pagePadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    IconButton(
-                      icon: Icon(
-                        Icons.settings,
-                        color: themeProvider.isDarkMode
-                            ? Colors.yellow[300]
-                            : Colors.yellow[800],
-                        size: isTablet ? 28 : 24,
-                      ),
-                      onPressed: () => _onItemTapped(2),
+                    _SimpleHomeHeader(
+                      isDarkMode: themeProvider.isDarkMode,
+                      onThemeTap: _toggleDarkMode,
                     ),
-                    PopupMenuButton<String>(
-                      icon: Icon(
-                        themeProvider.isDarkMode
-                            ? Icons.light_mode
-                            : Icons.dark_mode,
-                        color: themeProvider.isDarkMode
-                            ? Colors.yellow[300]
-                            : Colors.yellow[800],
-                        size: isTablet ? 28 : 24,
+
+                    SizedBox(height: isMobile ? 18 : 24),
+
+                    _SimpleHomeMainCard(
+                      currentTime: _currentTime,
+                      currentDate: _currentDate,
+                      isConnected: isConnected,
+                      totalDevices: totalDevices,
+                      isMobile: isMobile,
+                      onDevicesTap: () => _onItemTapped(1),
+                    ),
+
+                    if (!isConnected) ...[
+                      const SizedBox(height: 14),
+                      _SimpleConnectionWarning(
+                        onFindDeviceTap: _getAllConnectedDevicesButtonPressed,
                       ),
-                      onSelected: (String value) {
-                        if (value == 'toggle_theme') _toggleDarkMode();
-                      },
-                      itemBuilder: (BuildContext context) => [
-                        PopupMenuItem<String>(
-                          value: 'toggle_theme',
-                          child: Row(
-                            children: [
-                              Icon(
-                                themeProvider.isDarkMode
-                                    ? Icons.light_mode
-                                    : Icons.dark_mode,
-                                color: themeProvider.isDarkMode
-                                    ? Colors.yellow[300]
-                                    : Colors.yellow[800],
-                              ),
-                              SizedBox(width: isTablet ? 10 : 8),
-                              Text(
-                                themeProvider.isDarkMode
-                                    ? 'حالت روشن'
-                                    : 'حالت تاریک',
-                                style: TextStyle(
-                                  fontSize: isTablet ? 16 : 14,
-                                  color: themeProvider.isDarkMode
-                                      ? Colors.white
-                                      : Colors.black,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
+                    ],
+
+                    const SizedBox(height: 18),
+
+                    _SimpleHomeHint(
+                      text: isConnected
+                          ? 'برای کنترل وسایل، وارد اتاق کنترل شوید.'
+                          : 'ابتدا دستگاه را وصل کنید، سپس کنترل وسایل فعال می‌شود.',
                     ),
                   ],
                 ),
-              ],
+              ),
             ),
-          ),
-          Expanded(
-            child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: isTablet ? 30.0 : 20.0),
-              child: isTablet
-                  ? Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Container(
-                              width: screenWidth * 0.35,
-                              height: screenHeight * 0.35,
-                              padding: EdgeInsets.all(16.0),
-                              decoration: BoxDecoration(
-                                color: themeProvider.isDarkMode
-                                    ? Colors.grey[850]
-                                    : Colors.white,
-                                borderRadius: BorderRadius.circular(20),
-                                gradient: LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: themeProvider.isDarkMode
-                                      ? [
-                                          Colors.grey[850]!,
-                                          Colors.grey[900]!.withOpacity(0.8),
-                                        ]
-                                      : [
-                                          Colors.white,
-                                          Colors.yellow[100]!.withOpacity(0.7),
-                                        ],
-                                ),
-                              ),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.watch_later_rounded,
-                                        color: themeProvider.isDarkMode
-                                            ? Colors.yellow[300]
-                                            : Colors.yellow[800],
-                                        size: 32,
-                                      ),
-                                      SizedBox(width: 10),
-                                      Text(
-                                        _currentTime,
-                                        style: TextStyle(
-                                          fontSize: 36,
-                                          fontWeight: FontWeight.w800,
-                                          color: themeProvider.isDarkMode
-                                              ? Colors.yellow[300]
-                                              : Colors.grey[600],
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  SizedBox(height: 12),
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.calendar_today_rounded,
-                                        color: themeProvider.isDarkMode
-                                            ? Colors.yellow[300]
-                                            : Colors.yellow[800],
-                                        size: 20,
-                                      ),
-                                      SizedBox(width: 8),
-                                      Text(
-                                        _currentDate,
-                                        style: TextStyle(
-                                          fontSize: 16,
-                                          fontWeight: FontWeight.w600,
-                                          color: themeProvider.isDarkMode
-                                              ? Colors.grey[400]
-                                              : Colors.grey[800],
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
-                            SizedBox(height: 20),
-                            Column(
-                              children: [
-                                Text(
-                                  'خوش آمدید به اسمارت‌هوم',
-                                  style: TextStyle(
-                                    fontSize: 28,
-                                    fontWeight: FontWeight.bold,
-                                    color: themeProvider.isDarkMode
-                                        ? Colors.grey[300]
-                                        : Colors.grey[900],
-                                  ),
-                                ),
-                                SizedBox(height: 8),
-                                Text(
-                                  'خانه هوشمند خود را به‌راحتی مدیریت کنید',
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    color: themeProvider.isDarkMode
-                                        ? Colors.grey[400]
-                                        : Colors.grey[700],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                        Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Container(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 20,
-                                vertical: 12,
-                              ),
-                              decoration: BoxDecoration(
-                                color: themeProvider.isDarkMode
-                                    ? Colors.grey[850]
-                                    : Colors.white,
-                                borderRadius: BorderRadius.circular(15),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withOpacity(0.1),
-                                    blurRadius: 8,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ],
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    connectionProvider.isConnected
-                                        ? Icons.wifi
-                                        : Icons.wifi_off,
-                                    color: connectionProvider.isConnected
-                                        ? Colors.green
-                                        : Colors.red,
-                                    size: 24,
-                                  ),
-                                  SizedBox(width: 10),
-                                  Text(
-                                    connectionProvider.isConnected
-                                        ? 'متصل'
-                                        : 'اتصال قطع است',
-                                    style: TextStyle(
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.bold,
-                                      color: connectionProvider.isConnected
-                                          ? Colors.green
-                                          : Colors.red,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            SizedBox(height: 20),
-                            ElevatedButton(
-                              onPressed: () => _onItemTapped(1),
-                              style: ElevatedButton.styleFrom(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: 40,
-                                  vertical: 14,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(25),
-                                ),
-                                backgroundColor: themeProvider.isDarkMode
-                                    ? Colors.yellow[700]
-                                    : Colors.grey[700],
-                                elevation: 8,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    'مدیریت دستگاه‌ها',
-                                    style: TextStyle(
-                                      fontSize: 18,
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.grey[900]
-                                          : Colors.amber,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  SizedBox(width: 8),
-                                  Container(
-                                    padding: EdgeInsets.all(6),
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.grey[900]
-                                          : Colors.amber,
-                                    ),
-                                    child: Icon(
-                                      Icons.arrow_forward,
-                                      size: 20,
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.yellow[700]
-                                          : Colors.grey[700],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            SizedBox(height: 20),
-                            Container(
-                              padding: EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: themeProvider.isDarkMode
-                                    ? Colors.grey[850]
-                                    : Colors.white,
-                                borderRadius: BorderRadius.circular(12),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withOpacity(0.1),
-                                    blurRadius: 8,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ],
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.devices,
-                                    size: 20,
-                                    color: themeProvider.isDarkMode
-                                        ? Colors.yellow[300]
-                                        : Colors.yellow[800],
-                                  ),
-                                  SizedBox(width: 8),
-                                  Text(
-                                    'دستگاه‌های متصل: ${deviceProvider.getTotalDevices()}',
-                                    style: TextStyle(
-                                      fontSize: 16,
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.grey[400]
-                                          : Colors.grey[700],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    )
-                  : Column(
-                      children: [
-                        SizedBox(height: 10),
-                        Container(
-                          constraints: BoxConstraints(
-                            maxWidth: double.infinity,
-                          ),
-                          padding: EdgeInsets.all(16.0),
-                          decoration: BoxDecoration(
-                            color: themeProvider.isDarkMode
-                                ? Colors.grey[850]
-                                : Colors.white,
-                            borderRadius: BorderRadius.circular(20),
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: themeProvider.isDarkMode
-                                  ? [
-                                      Colors.grey[850]!,
-                                      Colors.grey[900]!.withOpacity(0.8),
-                                    ]
-                                  : [
-                                      Colors.white,
-                                      Colors.yellow[100]!.withOpacity(0.7),
-                                    ],
-                            ),
-                          ),
-                          child: Column(
-                            children: [
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.watch_later_rounded,
-                                    color: themeProvider.isDarkMode
-                                        ? Colors.yellow[300]
-                                        : Colors.yellow[800],
-                                    size: 28,
-                                  ),
-                                  SizedBox(width: 10),
-                                  Text(
-                                    _currentTime,
-                                    style: TextStyle(
-                                      fontSize: 32,
-                                      fontWeight: FontWeight.w800,
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.yellow[300]
-                                          : Colors.yellow[900],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              SizedBox(height: 12),
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.calendar_today_rounded,
-                                    color: themeProvider.isDarkMode
-                                        ? Colors.yellow[300]
-                                        : Colors.yellow[800],
-                                    size: 20,
-                                  ),
-                                  SizedBox(width: 8),
-                                  Text(
-                                    _currentDate,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.grey[400]
-                                          : Colors.grey[800],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                        SizedBox(height: 25),
-                        Text(
-                          'خوش آمدید به اسمارت‌هوم',
-                          style: TextStyle(
-                            fontSize: 24,
-                            fontWeight: FontWeight.bold,
-                            color: themeProvider.isDarkMode
-                                ? Colors.grey[300]
-                                : Colors.grey[900],
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                        SizedBox(height: 8),
-                        Text(
-                          'خانه هوشمند خود را به‌راحتی مدیریت کنید',
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: themeProvider.isDarkMode
-                                ? Colors.grey[400]
-                                : Colors.grey[700],
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                        SizedBox(height: 25),
-                        Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: 20,
-                            vertical: 12,
-                          ),
-                          decoration: BoxDecoration(
-                            color: themeProvider.isDarkMode
-                                ? Colors.grey[850]
-                                : Colors.white,
-                            borderRadius: BorderRadius.circular(15),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withOpacity(0.1),
-                                blurRadius: 8,
-                                offset: const Offset(0, 4),
-                              ),
-                            ],
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                connectionProvider.isConnected
-                                    ? Icons.wifi
-                                    : Icons.wifi_off,
-                                color: connectionProvider.isConnected
-                                    ? Colors.green
-                                    : Colors.red,
-                                size: 24,
-                              ),
-                              SizedBox(width: 10),
-                              Text(
-                                connectionProvider.isConnected
-                                    ? 'متصل'
-                                    : 'اتصال قطع است',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
-                                  color: connectionProvider.isConnected
-                                      ? Colors.green
-                                      : Colors.red,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        SizedBox(height: 25),
-                        ElevatedButton(
-                          onPressed: () => _onItemTapped(1),
-                          style: ElevatedButton.styleFrom(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 40,
-                              vertical: 14,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(25),
-                            ),
-                            backgroundColor: themeProvider.isDarkMode
-                                ? Colors.yellow[700]
-                                : Colors.grey[700],
-                            elevation: 8,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                'مدیریت دستگاه‌ها',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  color: themeProvider.isDarkMode
-                                      ? Colors.grey[900]
-                                      : Colors.amber,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              SizedBox(width: 8),
-                              Container(
-                                padding: EdgeInsets.all(6),
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: themeProvider.isDarkMode
-                                      ? Colors.grey[900]
-                                      : Colors.amber,
-                                ),
-                                child: Icon(
-                                  Icons.arrow_forward,
-                                  size: 20,
-                                  color: themeProvider.isDarkMode
-                                      ? Colors.yellow[700]
-                                      : Colors.grey[700],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        SizedBox(height: 20),
-                        Container(
-                          padding: EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: themeProvider.isDarkMode
-                                ? Colors.grey[850]
-                                : Colors.white,
-                            borderRadius: BorderRadius.circular(12),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withOpacity(0.1),
-                                blurRadius: 8,
-                                offset: const Offset(0, 4),
-                              ),
-                            ],
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.devices,
-                                size: 20,
-                                color: themeProvider.isDarkMode
-                                    ? Colors.yellow[300]
-                                    : Colors.yellow[800],
-                              ),
-                              SizedBox(width: 8),
-                              Text(
-                                'دستگاه‌های متصل: ${deviceProvider.getTotalDevices()}',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  color: themeProvider.isDarkMode
-                                      ? Colors.grey[400]
-                                      : Colors.grey[700],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-            ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -1210,6 +694,399 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               )
             : null,
+      ),
+    );
+  }
+}
+
+class _SimpleHomeHeader extends StatelessWidget {
+  final bool isDarkMode;
+  final VoidCallback onThemeTap;
+
+  const _SimpleHomeHeader({required this.isDarkMode, required this.onThemeTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Row(
+      children: [
+        Container(
+          width: 70,
+          height: 52,
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: colorScheme.outlineVariant.withOpacity(0.7),
+            ),
+          ),
+          child: Image.asset('assets/icons/icon.png', fit: BoxFit.contain),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'خانه هوشمند توپاز',
+                style: TextStyle(
+                  fontFamily: 'iransans',
+                  fontSize: 18,
+                  fontWeight: FontWeight.w900,
+                  color: colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                'مدیریت ساده خانه',
+                style: TextStyle(
+                  fontFamily: 'iransans',
+                  fontSize: 12,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+        IconButton(
+          onPressed: onThemeTap,
+          icon: Icon(
+            isDarkMode ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+          ),
+          tooltip: isDarkMode ? 'حالت روشن' : 'حالت تاریک',
+        ),
+      ],
+    );
+  }
+}
+
+class _SimpleHomeMainCard extends StatelessWidget {
+  final String currentTime;
+  final String currentDate;
+  final bool isConnected;
+  final int totalDevices;
+  final bool isMobile;
+  final VoidCallback onDevicesTap;
+
+  const _SimpleHomeMainCard({
+    required this.currentTime,
+    required this.currentDate,
+    required this.isConnected,
+    required this.totalDevices,
+    required this.isMobile,
+    required this.onDevicesTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final bool isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return Container(
+      padding: EdgeInsets.all(isMobile ? 18 : 24),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(30),
+        gradient: LinearGradient(
+          begin: Alignment.topRight,
+          end: Alignment.bottomLeft,
+          colors: isDark
+              ? [const Color(0xFF1A1A1A), const Color(0xFF050505)]
+              : [Colors.white, const Color(0xFFFFF4C7)],
+        ),
+        border: Border.all(color: colorScheme.primary.withOpacity(0.20)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(isDark ? 0.22 : 0.07),
+            blurRadius: 24,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      child: isMobile
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: _content(context),
+            )
+          : Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: _content(context),
+                  ),
+                ),
+                const SizedBox(width: 24),
+                _ClockBox(currentTime: currentTime, currentDate: currentDate),
+              ],
+            ),
+    );
+  }
+
+  List<Widget> _content(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return [
+      Row(
+        children: [
+          _ConnectionPill(isConnected: isConnected),
+          const Spacer(),
+          Icon(Icons.home_work_rounded, color: colorScheme.primary, size: 30),
+        ],
+      ),
+      const SizedBox(height: 22),
+      Text(
+        'خانه‌ات را سریع کنترل کن',
+        style: TextStyle(
+          fontFamily: 'iransans',
+          fontSize: isMobile ? 24 : 30,
+          height: 1.35,
+          fontWeight: FontWeight.w900,
+          color: colorScheme.onSurface,
+        ),
+      ),
+      const SizedBox(height: 8),
+      Text(
+        'وضعیت اتصال و تعداد دستگاه‌ها را ببین و برای کنترل وسایل وارد اتاق کنترل شو.',
+        style: TextStyle(
+          fontFamily: 'iransans',
+          fontSize: isMobile ? 13 : 15,
+          height: 1.8,
+          color: colorScheme.onSurfaceVariant,
+        ),
+      ),
+      if (isMobile) ...[
+        const SizedBox(height: 18),
+        _ClockBox(currentTime: currentTime, currentDate: currentDate),
+      ],
+      const SizedBox(height: 20),
+      Row(
+        children: [
+          Expanded(child: _DeviceCountBox(totalDevices: totalDevices)),
+          const SizedBox(width: 10),
+          ElevatedButton.icon(
+            onPressed: onDevicesTap,
+            icon: const Icon(Icons.devices_rounded),
+            label: const Text(
+              'اتاق کنترل',
+              style: TextStyle(
+                fontFamily: 'iransans',
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ];
+  }
+}
+
+class _ClockBox extends StatelessWidget {
+  final String currentTime;
+  final String currentDate;
+
+  const _ClockBox({required this.currentTime, required this.currentDate});
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Container(
+      width: 260,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Theme.of(context).cardColor.withOpacity(0.88),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.75)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            currentTime,
+            textDirection: TextDirection.ltr,
+            style: TextStyle(
+              fontFamily: 'iransans',
+              fontSize: 32,
+              fontWeight: FontWeight.w900,
+              color: colorScheme.primary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Icon(
+                Icons.calendar_today_rounded,
+                size: 17,
+                color: colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  currentDate,
+                  style: TextStyle(
+                    fontFamily: 'iransans',
+                    fontSize: 12,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DeviceCountBox extends StatelessWidget {
+  final int totalDevices;
+
+  const _DeviceCountBox({required this.totalDevices});
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Container(
+      height: 48,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: Theme.of(context).cardColor.withOpacity(0.88),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.75)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.devices_other_rounded,
+            size: 21,
+            color: colorScheme.primary,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '$totalDevices دستگاه',
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontFamily: 'iransans',
+                fontSize: 13,
+                fontWeight: FontWeight.w800,
+                color: colorScheme.onSurface,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConnectionPill extends StatelessWidget {
+  final bool isConnected;
+
+  const _ConnectionPill({required this.isConnected});
+
+  @override
+  Widget build(BuildContext context) {
+    final Color color = isConnected ? Colors.green : Colors.redAccent;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withOpacity(0.35)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            isConnected ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+            size: 18,
+            color: color,
+          ),
+          const SizedBox(width: 7),
+          Text(
+            isConnected ? 'متصل' : 'قطع اتصال',
+            style: TextStyle(
+              fontFamily: 'iransans',
+              fontSize: 12,
+              fontWeight: FontWeight.w900,
+              color: color,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SimpleConnectionWarning extends StatelessWidget {
+  final VoidCallback onFindDeviceTap;
+
+  const _SimpleConnectionWarning({required this.onFindDeviceTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.redAccent.withOpacity(0.09),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: Colors.redAccent.withOpacity(0.28)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.info_outline_rounded, color: Colors.redAccent),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'دستگاه وصل نیست. برای اتصال، دستگاه را جستجو کن.',
+              style: TextStyle(
+                fontFamily: 'iransans',
+                fontSize: 12,
+                height: 1.7,
+                color: colorScheme.onSurface,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: onFindDeviceTap,
+            child: const Text(
+              'جستجو',
+              style: TextStyle(
+                fontFamily: 'iransans',
+                fontWeight: FontWeight.w900,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SimpleHomeHint extends StatelessWidget {
+  final String text;
+
+  const _SimpleHomeHint({required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Text(
+      text,
+      textAlign: TextAlign.center,
+      style: TextStyle(
+        fontFamily: 'iransans',
+        fontSize: 12,
+        height: 1.7,
+        color: colorScheme.onSurfaceVariant,
       ),
     );
   }

@@ -372,21 +372,33 @@ class _ManageDeviceState extends State<ManageDevice>
 
   void _processReceivedMessage(String message) {
     try {
-      final Map<String, dynamic> data = jsonDecode(message);
+      final Map<String, dynamic> data = jsonDecode(message.trim());
 
       if (!data.containsKey("ON_OFF")) {
         debugPrint("پکت JSON معتبر است ولی ON_OFF ندارد: $message");
         return;
       }
 
-      // در اینجا فرض کردم maqsad همان deviceId دستگاه مقصد است.
-      // اگر شناسه دستگاه تو uid یا hub است، همین خط را تغییر بده.
-      final String receivedDeviceId = data["maqsad"].toString();
+      final String receivedDeviceId = data["uid"]?.toString() ?? "";
 
       if (receivedDeviceId != widget.deviceId) {
         debugPrint(
-          "deviceId مطابقت ندارد. received=$receivedDeviceId, current=${widget.deviceId}",
+          "uid دستگاه مطابقت ندارد. received=$receivedDeviceId, current=${widget.deviceId}",
         );
+        return;
+      }
+
+      final int deviceCode = data["hub"] is int
+          ? data["hub"]
+          : int.tryParse(data["hub"]?.toString() ?? "") ?? 0;
+
+      final int mode = data["mode"] is int
+          ? data["mode"]
+          : int.tryParse(data["mode"]?.toString() ?? "") ?? 0;
+
+      // طبق داکیومنت tx mode، وضعیت رله‌ها با mode 11 می‌آید.
+      if (mode != 11) {
+        debugPrint("پیام کلید است ولی mode وضعیت رله نیست. mode=$mode");
         return;
       }
 
@@ -396,7 +408,7 @@ class _ManageDeviceState extends State<ManageDevice>
 
       final String binaryState = onOffValue.toRadixString(2).padLeft(8, '0');
 
-      debugPrint("پیام JSON پردازش شد: ON_OFF=$onOffValue => $binaryState");
+      debugPrint("وضعیت رله‌ها دریافت شد: ON_OFF=$onOffValue => $binaryState");
 
       final deviceProvider = Provider.of<DeviceProvider>(
         context,
@@ -544,7 +556,7 @@ class _ManageDeviceState extends State<ManageDevice>
 
       await _reconnectIfNeeded();
 
-      final isConnectedAfterReconnect = Provider.of<ConnectionProvider>(
+      final bool isConnectedAfterReconnect = Provider.of<ConnectionProvider>(
         context,
         listen: false,
       ).isConnected;
@@ -565,7 +577,7 @@ class _ManageDeviceState extends State<ManageDevice>
       );
 
       int? parseNumber(String raw) {
-        final value = raw.trim();
+        final String value = raw.trim();
         if (value.isEmpty) return null;
 
         if (value.startsWith("0x") || value.startsWith("0X")) {
@@ -576,15 +588,32 @@ class _ManageDeviceState extends State<ManageDevice>
           return int.tryParse(value, radix: 16);
         }
 
-        final directNumber = int.tryParse(value);
+        final int? directNumber = int.tryParse(value);
         if (directNumber != null) return directNumber;
 
-        final match = RegExp(r'\d+').firstMatch(value);
+        final Match? match = RegExp(r'\d+').firstMatch(value);
         if (match != null) {
           return int.tryParse(match.group(0)!);
         }
 
         return null;
+      }
+
+      int switchDeviceCodeFromPoleCount(int poleCount) {
+        switch (poleCount) {
+          case 1:
+            return 61;
+          case 2:
+            return 62;
+          case 3:
+            return 63;
+          case 4:
+            return 64;
+          case 6:
+            return 66;
+          default:
+            return 64;
+        }
       }
 
       final int? destUid = parseNumber(widget.deviceId);
@@ -595,6 +624,20 @@ class _ManageDeviceState extends State<ManageDevice>
         );
       }
 
+      final device = deviceProvider.getDeviceById(
+        widget.deviceId,
+        widget.itemName,
+      );
+
+      final int? deviceInfoCode = int.tryParse(
+        widget.deviceInfo.isNotEmpty
+            ? widget.deviceInfo
+            : device["deviceInfo"]?.toString() ?? "",
+      );
+
+      final int poleCount =
+          int.tryParse(device["poleCount"]?.toString() ?? "4") ?? 4;
+
       final int lastPacketNumber = deviceProvider.getLastPacketNumber(
         widget.deviceId,
         relayNumber,
@@ -604,53 +647,49 @@ class _ManageDeviceState extends State<ManageDevice>
 
       final List<int> packet = List<int>.filled(30, 0);
 
-      const int sourceDeviceNumber = 7; // هاب / اپلیکیشن
+      const int sourceDeviceNumber = 7; // Hub
+      final int destinationDeviceNumber =
+          [61, 62, 63, 64, 66].contains(deviceInfoCode)
+          ? deviceInfoCode!
+          : switchDeviceCodeFromPoleCount(poleCount);
 
-      // اگر widget.deviceInfo برای کلید 4 پل عدد 64 دارد، خودش 64 می‌شود.
-      // اگر deviceInfo خالی یا غیرعددی بود، فعلاً برای کلید 4 پل پیش‌فرض 64 گذاشته شده.
-      final int destinationDeviceNumber = parseNumber(widget.deviceInfo) ?? 64;
+      // طبق فایل MODES:
+      // rx mode 15 = turn ON/OFF Relays
+      // state1 = relay number
+      // state2 = 0 or 1  =>  0 خاموش، 1 روشن
+      // mode 16 برای روشن/خاموش کردن همه رله‌ها با مقدار باینری است،
+      // پس برای تاگل یک رله نباید از mode 16 استفاده شود.
+      const int mode = 15;
+      final int state1 = relayNumber;
+      final int state2 = newValue ? 1 : 0;
 
-      // طبق داکیومنت:
-      // mode 15 = turn ON Relays
-      // mode 16 = turn OFF Relays
-      final int mode = newValue ? 15 : 16;
+      packet[0] = sourceDeviceNumber & 0xFF; // source_dev
+      packet[1] = destinationDeviceNumber & 0xFF; // dest_dev
 
-      packet[0] = sourceDeviceNumber & 0xFF; // شماره دستگاه خودم
-      packet[1] = destinationDeviceNumber & 0xFF; // شماره دستگاه مقصد
+      packet[2] = 0x00; // Sender UID High
+      packet[3] = 0x00; // Sender UID Low
 
-      packet[2] = 0x00; // UID دستگاه High؛ سمت STM32 با UID هاب جایگزین می‌شود
-      packet[3] = 0x00; // UID دستگاه Low
+      packet[4] = (destUid >> 8) & 0xFF; // Dest UID High
+      packet[5] = destUid & 0xFF; // Dest UID Low
 
-      packet[4] = (destUid >> 8) & 0xFF; // UID مقصد High
-      packet[5] = destUid & 0xFF; // UID مقصد Low
+      packet[6] = newPacketNumber; // packet_id
+      packet[7] = 0x23; // '#'
+      packet[8] = 0x00; // repeat_num
+      packet[9] = mode & 0xFF; // mode 15
 
-      packet[6] = newPacketNumber; // شماره پکت
-      packet[7] = 0x23; // #
-      packet[8] = 0x00; // تعداد بازنشر
-      packet[9] = mode & 0xFF; // مد کارکرد طبق داکیومنت
+      packet[10] = (state1 >> 8) & 0xFF; // state1 high
+      packet[11] = state1 & 0xFF; // state1 low = relay number
 
-      // برای mode 15 و 16:
-      // STATE1 = شماره رله از 1 تا 4
-      // STATE2 = صفر
-      packet[10] = 0x00;
-      packet[11] = relayNumber & 0xFF; // STATE1
+      packet[12] = (state2 >> 8) & 0xFF; // state2 high
+      packet[13] = state2 & 0xFF; // state2 low = 0 off / 1 on
 
-      packet[12] = 0x00;
-      packet[13] = 0x00; // STATE2
-
-      // واسط‌ها فعلاً صفر هستند:
-      // packet[14..29] = 0
-
-      final Uint8List bytesToSend = Uint8List.fromList([
-        ...packet,
-        0x0A, // '\n'
-      ]);
+      final Uint8List bytesToSend = Uint8List.fromList([...packet, 0x0A, 0x0D]);
 
       final String debugHex = bytesToSend
           .map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase())
           .join(' ');
 
-      debugPrint("پکت باینری ارسالی: $debugHex");
+      debugPrint("پکت رله ${newValue ? 'روشن' : 'خاموش'} ارسالی: $debugHex");
 
       final bool isMessageSent = await _serialService
           .writeBytes(bytesToSend)
@@ -661,6 +700,8 @@ class _ManageDeviceState extends State<ManageDevice>
               return false;
             },
           );
+
+      if (!mounted) return;
 
       if (isMessageSent) {
         debugPrint("دستور با موفقیت ارسال شد");
@@ -676,8 +717,6 @@ class _ManageDeviceState extends State<ManageDevice>
           relayNumber,
           newValue ? "1" : "0",
         );
-
-        if (!mounted) return;
 
         setState(() {
           sentMessages.add(debugHex);
@@ -697,11 +736,9 @@ class _ManageDeviceState extends State<ManageDevice>
 
         await saveSchedules();
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("ارسال دستور ناموفق بود")),
-          );
-        }
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text("ارسال دستور ناموفق بود")));
       }
     } catch (e) {
       debugPrint("خطای غیرمنتظره در ارسال دستور: $e");
