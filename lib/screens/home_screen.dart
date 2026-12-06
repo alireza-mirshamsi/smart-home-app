@@ -7,6 +7,7 @@ import 'package:flutter_serial_communication/flutter_serial_communication.dart';
 import 'package:flutter_serial_communication/models/device_info.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:shamsi_date/shamsi_date.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:topaz/providers/connection_provider.dart';
 import 'package:topaz/providers/device_provider.dart';
 import 'package:topaz/providers/theme_provider.dart';
@@ -47,62 +48,33 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   List<int> receivedBytesBuffer = [];
   bool isConnected = false;
 
+  // UID هاب اصلی به صورت سراسری برای تمام Roomها ذخیره می‌شود.
+  // TabScreen نیز همین کلید را می‌خواند.
+  static const String _mainHubUidPrefsKey = 'main_hub_uid';
+  int? _mainHubUid;
+  bool _isConnecting = false;
+  String _hubJsonReceiveBuffer = '';
+  StreamSubscription? _uiSerialSubscription;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _setupUiSerialListener();
     _initializeForegroundTask();
-    _checkAndConnectToDevice();
-    _flutterSerialCommunicationPlugin
-        .getSerialMessageListener()
-        .receiveBroadcastStream()
-        .listen((event) {
-          receivedBytesBuffer.addAll(event);
-          int endIndex = -1;
-          for (int i = 0; i < receivedBytesBuffer.length; i++) {
-            if (receivedBytesBuffer[i] == 0x46) {
-              int startIndex = -1;
-              for (int j = i - 1; j >= 0; j--) {
-                if (receivedBytesBuffer[j] == 0x23) {
-                  startIndex = j;
-                  endIndex = i;
-                  break;
-                }
-              }
-              if (startIndex != -1) break;
-            }
-          }
-
-          if (endIndex != -1) {
-            List<int> completeMessageBytes = receivedBytesBuffer.sublist(
-              0,
-              endIndex + 1,
-            );
-            String message;
-            try {
-              message = utf8.decode(completeMessageBytes);
-            } catch (e) {
-              message = "Error decoding: $e";
-            }
-            receivedBytesBuffer.removeRange(0, endIndex + 1);
-            message = message.trim();
-
-            setState(() {
-              receivedMessages.add(message);
-              _processReceivedMessage(message);
-            });
-            debugPrint("Received From Native: $message");
-          }
-        });
-
+    _initializeHubAndConnection();
     _flutterSerialCommunicationPlugin
         .getDeviceConnectionListener()
         .receiveBroadcastStream()
         .listen((event) {
+          if (!mounted) return;
           Provider.of<ConnectionProvider>(
             context,
             listen: false,
-          ).setConnectionStatus(event); // به‌روزرسانی وضعیت با Provider
+          ).setConnectionStatus(event);
+          isConnected = event;
+
+          if (event) {}
         });
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (mounted) {
@@ -124,6 +96,129 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       listen: false,
     ).loadDevicesFromHive('default_item');
     _loadMessagesFromHive();
+  }
+
+  Future<void> _initializeHubAndConnection() async {
+    await _loadMainHubUid();
+    await _checkAndConnectToDevice();
+  }
+
+  Future<void> _loadMainHubUid() async {
+    final prefs = await SharedPreferences.getInstance();
+    final int? savedUid = prefs.getInt(_mainHubUidPrefsKey);
+
+    if (savedUid != null && savedUid > 0 && savedUid <= 0xFFFF) {
+      if (mounted) {
+        setState(() {
+          _mainHubUid = savedUid;
+        });
+      } else {
+        _mainHubUid = savedUid;
+      }
+      debugPrint('Main Hub UID loaded: $savedUid');
+      return;
+    }
+
+    if (savedUid != null) {
+      await prefs.remove(_mainHubUidPrefsKey);
+    }
+    _mainHubUid = null;
+  }
+
+  Future<void> _saveMainHubUid(int uid) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_mainHubUidPrefsKey, uid);
+
+    if (mounted) {
+      setState(() {
+        _mainHubUid = uid;
+      });
+    } else {
+      _mainHubUid = uid;
+    }
+
+    debugPrint('Main Hub UID saved globally: $uid');
+  }
+
+  bool _tryDetectMainHubUidFromJson(Map<String, dynamic> data) {
+    // در firmware فعلی، send_json مقدار password_rx_uid خود Hub را
+    // داخل فیلد maqsad قرار می‌دهد. بنابراین بدون تغییر main.c می‌توانیم
+    // UID هاب را از هر پیام JSON معتبر دریافت‌شده روی USB یاد بگیریم.
+    final dynamic rawUid = data['maqsad'];
+    final int? uid = rawUid is int
+        ? rawUid
+        : int.tryParse(rawUid?.toString() ?? '');
+
+    if (uid == null || uid <= 0 || uid > 0xFFFF) {
+      return false;
+    }
+
+    if (_mainHubUid != uid) {
+      unawaited(_saveMainHubUid(uid));
+      debugPrint('Main Hub UID detected from JSON maqsad: $uid');
+    }
+
+    return true;
+  }
+
+  void _setupUiSerialListener() {
+    _uiSerialSubscription?.cancel();
+    _uiSerialSubscription = _flutterSerialCommunicationPlugin
+        .getSerialMessageListener()
+        .receiveBroadcastStream()
+        .listen(
+          (event) {
+            try {
+              final String chunk = utf8.decode(
+                List<int>.from(event),
+                allowMalformed: true,
+              );
+              _hubJsonReceiveBuffer += chunk;
+
+              while (true) {
+                final int start = _hubJsonReceiveBuffer.indexOf('{');
+                if (start == -1) break;
+                final int end = _hubJsonReceiveBuffer.indexOf('}', start + 1);
+                if (end == -1) break;
+
+                final String jsonMessage = _hubJsonReceiveBuffer
+                    .substring(start, end + 1)
+                    .trim();
+                _hubJsonReceiveBuffer = _hubJsonReceiveBuffer.substring(
+                  end + 1,
+                );
+
+                try {
+                  final dynamic decoded = jsonDecode(jsonMessage);
+                  if (decoded is Map<String, dynamic>) {
+                    _tryDetectMainHubUidFromJson(decoded);
+                  }
+                } catch (e) {
+                  debugPrint('HomeScreen JSON parse error: $e');
+                }
+
+                if (mounted) {
+                  setState(() {
+                    receivedMessages.add(jsonMessage);
+                    if (receivedMessages.length > 100) {
+                      receivedMessages.removeAt(0);
+                    }
+                  });
+                }
+              }
+
+              if (_hubJsonReceiveBuffer.length > 4096 &&
+                  !_hubJsonReceiveBuffer.contains('{')) {
+                _hubJsonReceiveBuffer = '';
+              }
+            } catch (e) {
+              debugPrint('HomeScreen serial parse error: $e');
+            }
+          },
+          onError: (error) {
+            debugPrint('HomeScreen serial listener error: $error');
+          },
+        );
   }
 
   Future<void> _initializeSerialConnection() async {
@@ -159,24 +254,60 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _checkAndConnectToDevice() async {
-    List<DeviceInfo> devices = await _flutterSerialCommunicationPlugin
-        .getAvailableDevices();
-    if (devices.isNotEmpty) {
-      bool isConnectionSuccess = await _flutterSerialCommunicationPlugin
-          .connect(devices.first, 115200);
-      if (isConnectionSuccess) {
-        isConnected = true;
-        FlutterForegroundTask.sendDataToMain({'isConnected': true});
-        print("Connected to device: ${devices.first.deviceName}");
-      } else {
+    if (_isConnecting) return;
+
+    final connectionProvider = Provider.of<ConnectionProvider>(
+      context,
+      listen: false,
+    );
+
+    if (connectionProvider.isConnected || isConnected) {
+      isConnected = true;
+      return;
+    }
+
+    _isConnecting = true;
+    try {
+      final List<DeviceInfo> devices = await _flutterSerialCommunicationPlugin
+          .getAvailableDevices();
+
+      if (devices.isEmpty) {
         isConnected = false;
+        if (mounted) {
+          connectionProvider.setConnectionStatus(false);
+        }
         FlutterForegroundTask.sendDataToMain({'isConnected': false});
-        print("Failed to connect to device (SerialTaskHandler)");
+        debugPrint('No devices found (HomeScreen)');
+        return;
       }
-    } else {
+
+      final bool isConnectionSuccess = await _flutterSerialCommunicationPlugin
+          .connect(devices.first, 115200);
+
+      isConnected = isConnectionSuccess;
+
+      if (mounted) {
+        connectionProvider.setConnectionStatus(isConnectionSuccess);
+      }
+
+      FlutterForegroundTask.sendDataToMain({
+        'isConnected': isConnectionSuccess,
+      });
+
+      if (isConnectionSuccess) {
+        debugPrint('Connected to device: ${devices.first.deviceName}');
+      } else {
+        debugPrint('Failed to connect to device (HomeScreen)');
+      }
+    } catch (e) {
       isConnected = false;
+      if (mounted) {
+        connectionProvider.setConnectionStatus(false);
+      }
       FlutterForegroundTask.sendDataToMain({'isConnected': false});
-      print("No devices found (SerialTaskHandler)");
+      debugPrint('Serial connection error: $e');
+    } finally {
+      _isConnecting = false;
     }
   }
 
@@ -352,28 +483,52 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _connectButtonPressed(DeviceInfo deviceInfo) async {
-    bool isConnectionSuccess = await _flutterSerialCommunicationPlugin.connect(
-      deviceInfo,
-      115200,
-    );
-    debugPrint("Is Connection Success (HomeScreen): $isConnectionSuccess");
-    if (isConnectionSuccess) {
-      Provider.of<ConnectionProvider>(
-        context,
-        listen: false,
-      ).setConnectionStatus(true);
+    if (_isConnecting) return;
+
+    _isConnecting = true;
+    try {
+      final bool isConnectionSuccess = await _flutterSerialCommunicationPlugin
+          .connect(deviceInfo, 115200);
+
+      debugPrint('Is Connection Success (HomeScreen): $isConnectionSuccess');
+
+      isConnected = isConnectionSuccess;
+
+      if (mounted) {
+        Provider.of<ConnectionProvider>(
+          context,
+          listen: false,
+        ).setConnectionStatus(isConnectionSuccess);
+      }
+
+      if (isConnectionSuccess) {}
+    } catch (e) {
+      debugPrint('Manual connection error: $e');
+      isConnected = false;
+      if (mounted) {
+        Provider.of<ConnectionProvider>(
+          context,
+          listen: false,
+        ).setConnectionStatus(false);
+      }
+    } finally {
+      _isConnecting = false;
     }
   }
 
   Future<void> _disconnectButtonPressed() async {
     await _flutterSerialCommunicationPlugin.disconnect();
+    isConnected = false;
     Provider.of<ConnectionProvider>(
       context,
       listen: false,
     ).setConnectionStatus(false);
-    setState(() {
-      receivedMessages.clear();
-    });
+    if (mounted) {
+      setState(() {
+        receivedMessages.clear();
+      });
+    }
+    // UID هاب عمداً پاک نمی‌شود تا اتصال بعدی و تمام Roomها همان Hub را بشناسند.
   }
 
   void _showConnectedDevicesSheet() {
@@ -394,6 +549,45 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   fontSize: 20,
                   fontFamily: 'iransans',
                   fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 12.0),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.hub_outlined),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _mainHubUid == null
+                            ? 'UID هاب هنوز شناسایی نشده؛ یک پیام از یکی از دستگاه‌های قبلاً Pair شده دریافت شود.'
+                            : 'UID هاب اصلی: $_mainHubUid (خودکار از JSON)',
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              _mainHubUid == null
+                                  ? 'برای شناسایی خودکار UID، یک کلید یا سنسور قبلاً متصل‌شده به هاب را فعال کنید.'
+                                  : 'UID هاب شناسایی شده است: $_mainHubUid',
+                            ),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.info_outline, size: 18),
+                      label: const Text('وضعیت'),
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 16.0),
@@ -417,9 +611,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           title: Text(device.productName),
                           subtitle: Text("Vendor ID: ${device.vendorId}"),
                           trailing: ElevatedButton(
-                            onPressed: () {
-                              _connectButtonPressed(device);
-                              Navigator.pop(context);
+                            onPressed: () async {
+                              await _connectButtonPressed(device);
+                              if (context.mounted) {
+                                Navigator.pop(context);
+                              }
                             },
                             child: const Text("اتصال"),
                           ),
@@ -457,6 +653,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     _timer.cancel();
+    _messageSubscription?.cancel();
+    _uiSerialSubscription?.cancel();
     FlutterForegroundTask.removeTaskDataCallback(_onReceiveTaskData);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();

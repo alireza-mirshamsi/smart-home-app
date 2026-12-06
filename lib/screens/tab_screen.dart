@@ -4,10 +4,12 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_serial_communication/models/device_info.dart';
 import 'package:topaz/providers/connection_provider.dart';
 import 'package:topaz/providers/device_provider.dart';
 import 'package:topaz/providers/theme_provider.dart';
+import 'package:topaz/screens/aio_page.dart';
 import 'package:topaz/screens/doors_windows_page.dart';
 // import 'package:topaz/screens/gas_sensor_page.dart';
 import 'package:topaz/screens/head_lamp.dart';
@@ -19,7 +21,12 @@ import 'package:topaz/services/serial_service.dart';
 
 class TabScreen extends StatefulWidget {
   final String itemName;
-  const TabScreen({required this.itemName});
+  final List<String> allRoomNames;
+
+  const TabScreen({
+    required this.itemName,
+    this.allRoomNames = const <String>[],
+  });
 
   @override
   _TabScreenState createState() => _TabScreenState();
@@ -40,6 +47,22 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
   String _selectedDeviceInfo = '61';
   String _jsonReceiveBuffer = '';
   int _hubPacketCounter = 0;
+
+  // Hub direct-command protocol (STM32 handle_direct_commands)
+  static const int _hubModeGetDeviceList = 5;
+  static const int _hubModeDeleteDevice = 6;
+  static const int _hubModeLearnRx = 7;
+  static const int _hubModeAddDevice = 8;
+  static const int _hubModeLearnTx = 11;
+  static const int _hubDeviceListResponseMode = 13;
+  static const int _maxVasile = 10;
+  static const String _mainHubUidPrefsKey = 'main_hub_uid';
+
+  final List<int> _hubDeviceUids = <int>[];
+  Completer<List<int>>? _hubListCompleter;
+  Timer? _hubListFinishTimer;
+  bool _isRequestingHubList = false;
+  int? _cachedHubUid;
 
   int? _parseNumber(String? raw) {
     if (raw == null) return null;
@@ -187,21 +210,88 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     return deviceData;
   }
 
-  int? _getSavedHubUid() {
-    final savedDevices = Provider.of<DeviceProvider>(
-      context,
-      listen: false,
-    ).getDevices(widget.itemName);
+  Future<void> _rememberHubUid(int uid) async {
+    if (uid <= 0 || uid > 0xFFFF) return;
 
-    for (final device in savedDevices) {
-      if (device["deviceInfo"] == "7") {
-        final hubUid = _parseNumber(device["deviceId"]);
-        if (hubUid != null && hubUid > 0 && hubUid <= 0xFFFF) {
-          return hubUid;
+    if (mounted && _cachedHubUid != uid) {
+      setState(() {
+        _cachedHubUid = uid;
+      });
+    } else {
+      _cachedHubUid = uid;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_mainHubUidPrefsKey, uid);
+    debugPrint('Main Hub UID cached globally: $uid');
+  }
+
+  void _tryDetectHubUidFromPacket(Map<String, dynamic> data) {
+    // بدون تغییر main.c: در JSON فعلی STM32، فیلد maqsad برابر
+    // password_rx_uid خود Hub است. با دیدن هر پیام معتبر، UID را global ذخیره می‌کنیم.
+    final int? uid = _readIntField(data, 'maqsad');
+
+    if (uid == null || uid <= 0 || uid > 0xFFFF) {
+      return;
+    }
+
+    if (_cachedHubUid != uid) {
+      unawaited(_rememberHubUid(uid));
+      debugPrint('Main Hub UID detected from JSON maqsad in TabScreen: $uid');
+    }
+  }
+
+  Future<void> _forgetHubUidIfMatches(int uid) async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedUid = prefs.getInt(_mainHubUidPrefsKey);
+
+    if (savedUid == uid || _cachedHubUid == uid) {
+      _cachedHubUid = null;
+      await prefs.remove(_mainHubUidPrefsKey);
+      debugPrint('Main Hub UID removed from global cache: $uid');
+    }
+  }
+
+  Future<int?> _getSavedHubUid() async {
+    if (_cachedHubUid != null) return _cachedHubUid;
+
+    final prefs = await SharedPreferences.getInstance();
+    final int? globalHubUid = prefs.getInt(_mainHubUidPrefsKey);
+    if (globalHubUid != null && globalHubUid > 0 && globalHubUid <= 0xFFFF) {
+      if (mounted && _cachedHubUid != globalHubUid) {
+        setState(() {
+          _cachedHubUid = globalHubUid;
+        });
+      } else {
+        _cachedHubUid = globalHubUid;
+      }
+      return globalHubUid;
+    }
+
+    // Migration/fallback for older app data:
+    // search the current room and all known rooms for a saved Main Hub,
+    // then cache its UID globally. This makes one Hub usable by every room.
+    final deviceProvider = Provider.of<DeviceProvider>(context, listen: false);
+    final roomNames = <String>{widget.itemName, ...widget.allRoomNames};
+
+    for (final roomName in roomNames) {
+      await deviceProvider.loadDevicesFromHive(roomName);
+      final savedDevices = deviceProvider.getDevices(roomName);
+
+      for (final device in savedDevices) {
+        if (device['deviceInfo'] == '7') {
+          final hubUid = _parseNumber(device['deviceId']);
+          if (hubUid != null && hubUid > 0 && hubUid <= 0xFFFF) {
+            await _rememberHubUid(hubUid);
+            // Restore the current room after migration scan.
+            await deviceProvider.loadDevicesFromHive(widget.itemName);
+            return hubUid;
+          }
         }
       }
     }
 
+    await deviceProvider.loadDevicesFromHive(widget.itemName);
     return null;
   }
 
@@ -234,13 +324,22 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    Provider.of<DeviceProvider>(
-      context,
-      listen: false,
-    ).loadDevicesFromHive(widget.itemName);
-    _loadDevicesFromHive();
-    _checkAndConnectToDevice();
+    _initializeTabScreen();
+  }
+
+  Future<void> _initializeTabScreen() async {
+    final deviceProvider = Provider.of<DeviceProvider>(context, listen: false);
+    await deviceProvider.loadDevicesFromHive(widget.itemName);
+
+    if (!mounted) return;
+
+    await _loadDevicesFromHive();
+    await _getSavedHubUid(); // migration/fallback از داده‌های قدیمی
+
+    // Listener را قبل از اتصال فعال می‌کنیم تا هر JSON رسیده از STM32
+    // بتواند UID هاب را از فیلد maqsad به صورت خودکار ثبت کند.
     _setupSerialListener();
+    await _checkAndConnectToDevice();
   }
 
   @override
@@ -344,14 +443,14 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
       }
     }
 
-    final int? hubUid = _getSavedHubUid();
+    final int? hubUid = await _getSavedHubUid();
 
     if (hubUid == null) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              "UID هاب اصلی پیدا نشد. ابتدا هاب اصلی را دستی اضافه کنید.",
+              'UID هاب هنوز شناسایی نشده است. یک کلید یا سنسور قبلاً Pair شده را فعال کنید تا اپ UID هاب را از پیام JSON تشخیص دهد.',
             ),
           ),
         );
@@ -406,6 +505,256 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     return sent;
   }
 
+  bool _handleHubDeviceListPacket(Map<String, dynamic> data) {
+    final int? responseMode = _readIntField(data, "mode");
+    final int? sourceDevice = _readIntField(data, "hub");
+    final int? responseHubUid = _readIntField(data, "uid");
+    final int? savedHubUid = _cachedHubUid;
+
+    if (responseMode != _hubDeviceListResponseMode || sourceDevice != 7) {
+      return false;
+    }
+
+    // اگر UID هاب را می‌دانیم، پاسخ فقط باید متعلق به همان هاب باشد.
+    if (savedHubUid != null && responseHubUid != savedHubUid) {
+      return false;
+    }
+
+    final int? uid1 = _readIntField(data, "ON_OFF");
+    final int? uid2 = _readIntField(data, "relay");
+
+    for (final int? uid in <int?>[uid1, uid2]) {
+      if (uid == null || uid == 0 || uid == 0xFFFF) continue;
+      if (!_hubDeviceUids.contains(uid)) {
+        _hubDeviceUids.add(uid);
+      }
+    }
+
+    // Firmware پکت پایان جداگانه نمی‌فرستد؛ بعد از آخرین پکت کمی صبر می‌کنیم.
+    _hubListFinishTimer?.cancel();
+    _hubListFinishTimer = Timer(const Duration(milliseconds: 300), () {
+      final completer = _hubListCompleter;
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(List<int>.unmodifiable(_hubDeviceUids));
+      }
+    });
+
+    debugPrint("Hub device-list chunk: $_hubDeviceUids");
+    return true;
+  }
+
+  Future<List<int>> _requestHubDeviceList({bool showResult = true}) async {
+    if (_isRequestingHubList && _hubListCompleter != null) {
+      return _hubListCompleter!.future;
+    }
+
+    _hubDeviceUids.clear();
+    _hubListFinishTimer?.cancel();
+    _hubListCompleter = Completer<List<int>>();
+
+    if (mounted) {
+      setState(() {
+        _isRequestingHubList = true;
+      });
+    } else {
+      _isRequestingHubList = true;
+    }
+
+    final bool sent = await _sendHubDirectCommand(
+      mode: _hubModeGetDeviceList,
+      state1: 9,
+      state2: 0,
+    );
+
+    if (!sent) {
+      final completer = _hubListCompleter;
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(<int>[]);
+      }
+    } else {
+      // اگر لیست خالی باشد Firmware هیچ پکتی برنمی‌گرداند؛ timeout نقش پایان را دارد.
+      _hubListFinishTimer = Timer(const Duration(milliseconds: 1200), () {
+        final completer = _hubListCompleter;
+        if (completer != null && !completer.isCompleted) {
+          completer.complete(List<int>.unmodifiable(_hubDeviceUids));
+        }
+      });
+    }
+
+    List<int> result;
+    try {
+      result = await _hubListCompleter!.future.timeout(
+        const Duration(seconds: 4),
+        onTimeout: () => List<int>.unmodifiable(_hubDeviceUids),
+      );
+    } finally {
+      _hubListFinishTimer?.cancel();
+      _hubListFinishTimer = null;
+      _hubListCompleter = null;
+
+      if (mounted) {
+        setState(() {
+          _isRequestingHubList = false;
+        });
+      } else {
+        _isRequestingHubList = false;
+      }
+    }
+
+    if (showResult && mounted) {
+      await _showHubDeviceListDialog(result);
+    }
+
+    return result;
+  }
+
+  Future<void> _showHubDeviceListDialog(List<int> uids) async {
+    if (!mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final themeProvider = Provider.of<ThemeProvider>(dialogContext);
+        return AlertDialog(
+          title: const Text('لیست دستگاه‌های ذخیره‌شده در هاب'),
+          backgroundColor: themeProvider.isDarkMode
+              ? Colors.grey[850]
+              : Colors.white,
+          content: SizedBox(
+            width: double.maxFinite,
+            child: uids.isEmpty
+                ? const Text('هیچ UID معتبری در هاب ذخیره نشده است.')
+                : ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: uids.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, index) {
+                      return ListTile(
+                        dense: true,
+                        leading: CircleAvatar(child: Text('${index + 1}')),
+                        title: Text('UID: ${uids[index]}'),
+                      );
+                    },
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('بستن'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<bool> _removeUidFromHubWithoutChangingFirmware(int uid) async {
+    if (uid <= 0 || uid > 0xFFFF) return false;
+
+    // The current STM32 single-delete branch rewrites Flash without erasing the
+    // page first. To keep main.c unchanged and avoid that Flash limitation, the
+    // app rebuilds the Hub UID list using commands that already exist:
+    //   1) mode 5  -> read all UIDs
+    //   2) mode 6, state2=0 -> erase all UIDs
+    //   3) mode 8  -> add every UID except the deleted one
+    final List<int> hubUids = await _requestHubDeviceList(showResult: false);
+
+    if (!hubUids.contains(uid)) {
+      // Hub does not contain this UID. It is safe to remove only the local card.
+      debugPrint('UID $uid is not present in Hub list; local-only removal.');
+      return true;
+    }
+
+    final List<int> remaining = hubUids.where((value) => value != uid).toList();
+
+    final bool cleared = await _sendHubDirectCommand(
+      mode: _hubModeDeleteDevice,
+      state1: 0,
+      state2: 0,
+    );
+
+    if (!cleared) return false;
+
+    // Give the MCU a short gap after page erase before programming UIDs again.
+    await Future.delayed(const Duration(milliseconds: 40));
+
+    for (final int remainingUid in remaining) {
+      final bool added = await _sendHubDirectCommand(
+        mode: _hubModeAddDevice,
+        state1: remainingUid,
+        state2: 0,
+      );
+
+      if (!added) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'بازسازی لیست هاب کامل نشد. دوباره «لیست هاب» را بررسی کنید.',
+              ),
+            ),
+          );
+        }
+        return false;
+      }
+
+      await Future.delayed(const Duration(milliseconds: 20));
+    }
+
+    return true;
+  }
+
+  Future<void> _deleteDeviceFromHubAndLocal(
+    String deviceId,
+    String deviceName,
+  ) async {
+    final deviceProvider = Provider.of<DeviceProvider>(context, listen: false);
+    final matchingDevice = deviceProvider
+        .getDevices(widget.itemName)
+        .where((device) => device["deviceId"] == deviceId)
+        .toList();
+
+    final bool isMainHub =
+        matchingDevice.isNotEmpty && matchingDevice.first["deviceInfo"] == "7";
+
+    // The Main Hub is an app-level/global setting; it is not stored inside its
+    // own buffer_vasile list, so removing its card does not send mode 6.
+    if (isMainHub) {
+      final int? hubUid = _parseNumber(deviceId);
+      if (hubUid != null) {
+        await _forgetHubUidIfMatches(hubUid);
+      }
+      deviceProvider.removeDevice(deviceId, widget.itemName);
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('هاب $deviceName از اپ حذف شد')));
+      }
+      return;
+    }
+
+    final int? uid = _parseNumber(deviceId);
+    if (uid == null || uid <= 0 || uid > 0xFFFF) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('UID دستگاه معتبر نیست: $deviceId')),
+        );
+      }
+      return;
+    }
+
+    final bool hubUpdated = await _removeUidFromHubWithoutChangingFirmware(uid);
+    if (!hubUpdated) return;
+
+    deviceProvider.removeDevice(deviceId, widget.itemName);
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('دستگاه $deviceName از هاب و اپ حذف شد')),
+      );
+    }
+  }
+
   Future<void> _loadDevicesFromHive() async {
     final devices = Provider.of<DeviceProvider>(
       context,
@@ -417,29 +766,41 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _checkAndConnectToDevice() async {
-    List<DeviceInfo> devices = await _serialService.getAvailableDevices();
+    final connectionProvider = Provider.of<ConnectionProvider>(
+      context,
+      listen: false,
+    );
+
+    if (connectionProvider.isConnected) {
+      debugPrint('Serial already connected');
+      return;
+    }
+
+    final List<DeviceInfo> devices = await _serialService.getAvailableDevices();
+    if (!mounted) return;
+
     if (devices.isNotEmpty) {
-      bool isConnectionSuccess = await _serialService.connect(
+      final bool isConnectionSuccess = await _serialService.connect(
         devices.first,
         115200,
       );
+
+      if (!mounted) return;
+
       if (isConnectionSuccess) {
-        Provider.of<ConnectionProvider>(
-          context,
-          listen: false,
-        ).setConnectionStatus(true);
-        debugPrint("اتصال به دستگاه ${devices.first.deviceName} برقرار شد");
+        connectionProvider.setConnectionStatus(true);
+        debugPrint('اتصال به دستگاه ${devices.first.deviceName} برقرار شد');
       } else {
-        debugPrint("اتصال به دستگاه ناموفق بود");
+        debugPrint('اتصال به دستگاه ناموفق بود');
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("اتصال به دستگاه ناموفق بود")),
+          const SnackBar(content: Text('اتصال به دستگاه ناموفق بود')),
         );
       }
     } else {
-      debugPrint("هیچ دستگاهی یافت نشد");
+      debugPrint('هیچ دستگاهی یافت نشد');
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text("هیچ دستگاهی یافت نشد")));
+      ).showSnackBar(const SnackBar(content: Text('هیچ دستگاهی یافت نشد')));
     }
   }
 
@@ -521,6 +882,15 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     try {
       final Map<String, dynamic> data = jsonDecode(message.trim());
 
+      // بدون تغییر main.c، UID هاب را از maqsad همین پیام یاد می‌گیریم.
+      // خود پیام همچنان باید برای Learn/Status پردازش شود، پس return نمی‌کنیم.
+      _tryDetectHubUidFromPacket(data);
+
+      // پاسخ Get Device List هاب: mode=13, hub=7
+      if (_handleHubDeviceListPacket(data)) {
+        return;
+      }
+
       final String deviceCode = data["hub"]?.toString() ?? "";
       final String receivedDeviceId = data["uid"]?.toString() ?? "";
 
@@ -559,6 +929,13 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
           );
 
           if (deviceData != null) {
+            if (deviceCode == '7') {
+              final int? learnedHubUid = _parseNumber(receivedDeviceId);
+              if (learnedHubUid != null) {
+                unawaited(_rememberHubUid(learnedHubUid));
+              }
+            }
+
             deviceProvider.addDevice(deviceData, widget.itemName);
 
             debugPrint(
@@ -637,6 +1014,42 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     });
   }
 
+  Future<bool> _hubHasFreeUidSlot() async {
+    final int? hubUid = await _getSavedHubUid();
+    if (hubUid == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'UID هاب هنوز شناسایی نشده است. ابتدا یک پیام از دستگاه قبلاً Pair شده دریافت کنید.',
+            ),
+          ),
+        );
+      }
+      return false;
+    }
+
+    final List<int> currentHubUids = await _requestHubDeviceList(
+      showResult: false,
+    );
+
+    if (currentHubUids.length < _maxVasile) {
+      return true;
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'حافظه UID هاب پر است. با firmware فعلی حداکثر 10 دستگاه قابل ذخیره است.',
+          ),
+        ),
+      );
+    }
+
+    return false;
+  }
+
   Future<void> _sendLearnCommand() async {
     if (_isLearning || _isReceiving || _isTransmitting) {
       if (mounted) {
@@ -649,6 +1062,8 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
       return;
     }
 
+    if (!await _hubHasFreeUidSlot()) return;
+
     // طبق فایل MODES:
     // RX mode 7 = go to learn rx
     // state1 = 1 برای one way learn
@@ -656,11 +1071,10 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     //
     // برای دکمه «افزودن دستگاه» حالت two way مناسب‌تر است؛
     // یعنی هاب ابتدا وارد Learn RX می‌شود و بعد از دریافت دستگاه، Learn TX را هم انجام می‌دهد.
-    const int learnRxMode = 7;
     const int twoWayLearn = 2;
 
     final bool isMessageSent = await _sendHubDirectCommand(
-      mode: learnRxMode,
+      mode: _hubModeLearnRx,
       state1: twoWayLearn,
       state2: 0,
     );
@@ -700,6 +1114,8 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
       return;
     }
 
+    if (!await _hubHasFreeUidSlot()) return;
+
     // طبق فایل MODES:
     // RX mode 11 = go to learn tx
     // state1 = 1 برای one way learn
@@ -709,7 +1125,6 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     // اگر state1 فقط 1 باشد، هاب فقط TX انجام می‌دهد و اپ لزوماً پیامی برای اضافه‌کردن دستگاه دریافت نمی‌کند.
     // بنابراین برای اضافه‌شدن خودکار دستگاه، Trans را به صورت two way می‌فرستیم:
     // اول TX برای یاد دادن هاب به دستگاه، بعد RX برای گرفتن uid/deviceCode از دستگاه.
-    const int learnTxMode = 11;
     const int twoWayLearn = 2;
 
     if (!mounted) return;
@@ -721,7 +1136,7 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
 
     try {
       final bool isMessageSent = await _sendHubDirectCommand(
-        mode: learnTxMode,
+        mode: _hubModeLearnTx,
         state1: twoWayLearn,
         state2: 0,
       );
@@ -753,22 +1168,82 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     }
   }
 
-  _sendClearCommand() async {
-    String command = "CLEAR\r";
-    bool isMessageSent = await _serialService.write(command);
-    debugPrint("Is CLEAR Command Sent: $isMessageSent");
+  Future<void> _sendClearCommand() async {
+    if (!mounted) return;
+
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('پاک کردن لیست هاب'),
+        content: const Text(
+          'همه UIDهای ذخیره‌شده در حافظه هاب پاک شوند؟ هاب اصلی در اپ باقی می‌ماند.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('لغو'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+            child: const Text(
+              'پاک کردن',
+              style: TextStyle(color: Colors.white),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    final bool sent = await _sendHubDirectCommand(
+      mode: _hubModeDeleteDevice,
+      state1: 0,
+      state2: 0,
+    );
+
+    debugPrint("Is HUB CLEAR Command Sent: $sent");
+    if (!sent || !mounted) return;
+
+    final deviceProvider = Provider.of<DeviceProvider>(context, listen: false);
+    final List<String> roomNames = widget.allRoomNames.isEmpty
+        ? <String>[widget.itemName]
+        : widget.allRoomNames.toSet().toList();
+
+    // Hub اصلی را نگه می‌داریم و دستگاه‌های همه Roomها را با Hub همگام می‌کنیم.
+    for (final roomName in roomNames) {
+      await deviceProvider.loadDevicesFromHive(roomName);
+      final currentDevices = List<Map<String, String>>.from(
+        deviceProvider.getDevices(roomName),
+      );
+
+      for (final device in currentDevices) {
+        if (device['deviceInfo'] != '7' && device['deviceId'] != null) {
+          deviceProvider.removeDevice(device['deviceId']!, roomName);
+        }
+      }
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('لیست دستگاه‌های هاب و همه Roomها پاک شد'),
+        ),
+      );
+    }
   }
 
   void _toggleDarkMode() {
     Provider.of<ThemeProvider>(context, listen: false).toggleTheme();
   }
 
-  // Show confirmation dialog for device deletion
+  // حذف دستگاه از Hub و سپس از حافظه محلی اپ
   void _showDeleteDeviceDialog(String deviceId, String deviceName) {
     showDialog(
       context: context,
-      builder: (context) {
-        final themeProvider = Provider.of<ThemeProvider>(context);
+      builder: (dialogContext) {
+        final themeProvider = Provider.of<ThemeProvider>(dialogContext);
         return AlertDialog(
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16.0),
@@ -795,21 +1270,13 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(context).pop(),
+              onPressed: () => Navigator.of(dialogContext).pop(),
               child: const Text('لغو', style: TextStyle(color: Colors.grey)),
             ),
             ElevatedButton(
               onPressed: () {
-                Provider.of<DeviceProvider>(
-                  context,
-                  listen: false,
-                ).removeDevice(deviceId, widget.itemName);
-                Navigator.of(context).pop();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('دستگاه $deviceName با موفقیت حذف شد'),
-                  ),
-                );
+                Navigator.of(dialogContext).pop();
+                _deleteDeviceFromHubAndLocal(deviceId, deviceName);
               },
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.red,
@@ -989,9 +1456,11 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
                   ),
                 ),
                 ElevatedButton(
-                  onPressed: () {
-                    _addDeviceManually();
-                    Navigator.of(context).pop();
+                  onPressed: () async {
+                    final bool added = await _addDeviceManually();
+                    if (added && context.mounted) {
+                      Navigator.of(context).pop();
+                    }
                   },
                   style: ElevatedButton.styleFrom(
                     backgroundColor: themeProvider.isDarkMode
@@ -1014,19 +1483,26 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _addDeviceManually() {
-    String inputDeviceId = _deviceIdController.text.trim();
+  Future<bool> _addDeviceManually() async {
+    final String inputDeviceId = _deviceIdController.text.trim();
 
-    // بررسی خالی نبودن Device ID
     if (inputDeviceId.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("لطفاً شناسه دستگاه را وارد کنید")),
       );
-      return;
+      return false;
     }
 
-    // بررسی تکراری نبودن Device ID
-    bool deviceExists = Provider.of<DeviceProvider>(context, listen: false)
+    final int? uid = _parseNumber(inputDeviceId);
+    if (uid == null || uid <= 0 || uid > 0xFFFF) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Device ID باید بین 1 تا 65535 باشد")),
+      );
+      return false;
+    }
+
+    final deviceProvider = Provider.of<DeviceProvider>(context, listen: false);
+    final bool deviceExists = deviceProvider
         .getDevices(widget.itemName)
         .any((device) => device["deviceId"] == inputDeviceId);
 
@@ -1036,7 +1512,7 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
           content: Text("دستگاه با این شناسه قبلاً اضافه شده است"),
         ),
       );
-      return;
+      return false;
     }
 
     // پیدا کردن اطلاعات دستگاه انتخاب شده
@@ -1106,427 +1582,956 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
       };
     }
 
-    // افزودن دستگاه
-    Provider.of<DeviceProvider>(
-      context,
-      listen: false,
-    ).addDevice(deviceData, widget.itemName);
+    // Hub اصلی global است و به Room خاصی وابسته نیست.
+    // خود Hub را داخل buffer_vasile خودش ذخیره نمی‌کنیم.
+    if (_selectedDeviceInfo == '7') {
+      final int? existingHubUid = await _getSavedHubUid();
+      if (existingHubUid != null && existingHubUid != uid) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'یک هاب اصلی با UID=$existingHubUid قبلاً ثبت شده است. ابتدا هاب قبلی را حذف کنید.',
+              ),
+            ),
+          );
+        }
+        return false;
+      }
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('دستگاه $deviceName با موفقیت اضافه شد')),
+      await _rememberHubUid(uid);
+    } else {
+      // قبل از افزودن، ظرفیت Hub را با MAX_VASILE فعلی firmware چک می‌کنیم.
+      final List<int> currentHubUids = await _requestHubDeviceList(
+        showResult: false,
+      );
+      if (!currentHubUids.contains(uid) &&
+          currentHubUids.length >= _maxVasile) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('حافظه UID هاب پر است (حداکثر 10 دستگاه).'),
+            ),
+          );
+        }
+        return false;
+      }
+
+      final bool sent = await _sendHubDirectCommand(
+        mode: _hubModeAddDevice,
+        state1: uid,
+        state2: 0,
+      );
+
+      if (!sent) return false;
+    }
+
+    deviceProvider.addDevice(deviceData, widget.itemName);
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _selectedDeviceInfo == "7"
+                ? 'هاب اصلی $deviceName با موفقیت در اپ ثبت شد'
+                : 'دستگاه $deviceName در هاب و اپ اضافه شد',
+          ),
+        ),
+      );
+    }
+
+    debugPrint(
+      "Device manually added: $deviceName with ID $inputDeviceId | hubMode=${_selectedDeviceInfo == '7' ? 'local-hub' : _hubModeAddDevice}",
     );
 
-    debugPrint("Device manually added: $deviceName with ID $inputDeviceId");
+    return true;
   }
 
   @override
   void dispose() {
     _serialSubscription?.cancel();
     _receiveTimer?.cancel();
+    _hubListFinishTimer?.cancel();
+    final hubListCompleter = _hubListCompleter;
+    if (hubListCompleter != null && !hubListCompleter.isCompleted) {
+      hubListCompleter.complete(List<int>.unmodifiable(_hubDeviceUids));
+    }
     _deviceIdController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final connectionProvider = Provider.of<ConnectionProvider>(context);
-    final isTablet = MediaQuery.of(context).size.width > 600;
-    final themeProvider = Provider.of<ThemeProvider>(context);
-    final deviceProvider = Provider.of<DeviceProvider>(context);
+  bool get _isHubBusy =>
+      _isLearning || _isReceiving || _isTransmitting || _isRequestingHubList;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          widget.itemName,
-          style: TextStyle(
-            fontSize: isTablet ? 30 : 20,
-            fontWeight: FontWeight.bold,
-            color: Colors.black,
-          ),
+  Future<void> _refreshRoom() async {
+    final deviceProvider = Provider.of<DeviceProvider>(context, listen: false);
+    await deviceProvider.loadDevicesFromHive(widget.itemName);
+    await _getSavedHubUid();
+    if (mounted) setState(() {});
+  }
+
+  void _openDevice(Map<String, String> device) {
+    final String info = device["deviceInfo"] ?? '';
+    final String id = device["deviceId"] ?? '';
+    final String name = device["name"] ?? 'دستگاه';
+
+    Widget page;
+
+    if (info == "3") {
+      page = AioPage(deviceName: name, deviceId: deviceId);
+    } else if (info == "12") {
+      page = MotionPage(deviceName: name, deviceId: id);
+    } else if (info == "5") {
+      page = HeadLamp(
+        deviceId: id,
+        itemName: widget.itemName,
+        deviceInfo: info,
+      );
+    } else if (info == "13") {
+      page = SmokePage(deviceName: name, deviceId: deviceId);
+    } else if (info == "14") {
+      page = DoorsWindowsPage(deviceName: name, deviceId: deviceId);
+    } else if (info == "11") {
+      page = TemperatureAndHumidity(deviceName: name, deviceId: id);
+    } else {
+      page = ManageDevice(
+        deviceId: id,
+        itemName: widget.itemName,
+        deviceInfo: info,
+      );
+    }
+
+    Navigator.push(context, MaterialPageRoute(builder: (_) => page));
+  }
+
+  IconData _deviceIcon(String? code) {
+    switch (code) {
+      case '61':
+      case '62':
+      case '63':
+      case '64':
+      case '66':
+        return Icons.toggle_on_rounded;
+      case '12':
+        return Icons.directions_run_rounded;
+      case '13':
+        return Icons.local_fire_department_rounded;
+      case '14':
+        return Icons.meeting_room_rounded;
+      case '11':
+        return Icons.thermostat_rounded;
+      case '5':
+        return Icons.lightbulb_outline_rounded;
+      case '9':
+        return Icons.settings_remote_rounded;
+      case '7':
+        return Icons.router_rounded;
+      case '4':
+        return Icons.bolt_rounded;
+      case '3':
+        return Icons.memory_rounded;
+      default:
+        return Icons.devices_other_rounded;
+    }
+  }
+
+  Color _deviceAccent(BuildContext context, String? code) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    switch (code) {
+      case '61':
+      case '62':
+      case '63':
+      case '64':
+      case '66':
+        return dark ? const Color(0xFFFFC857) : const Color(0xFFB7791F);
+      case '12':
+        return dark ? const Color(0xFF68D391) : const Color(0xFF2F855A);
+      case '13':
+        return dark ? const Color(0xFFFC8181) : const Color(0xFFC53030);
+      case '14':
+        return dark ? const Color(0xFF76E4F7) : const Color(0xFF0E7490);
+      case '11':
+        return dark ? const Color(0xFF90CDF4) : const Color(0xFF2B6CB0);
+      case '5':
+        return dark ? const Color(0xFFF6E05E) : const Color(0xFFB7791F);
+      case '9':
+      case '7':
+        return dark ? const Color(0xFFB794F4) : const Color(0xFF6B46C1);
+      default:
+        return Theme.of(context).colorScheme.primary;
+    }
+  }
+
+  String _busyStatusText() {
+    if (_isTransmitting) return 'در حال Learn کلید / Trans...';
+    if (_isLearning) return 'در حال شناسایی دستگاه...';
+    if (_isReceiving) return 'در حال دریافت پیام‌ها...';
+    if (_isRequestingHubList) return 'در حال دریافت لیست هاب...';
+    return 'آماده';
+  }
+
+  Widget _buildOverviewCard({
+    required BuildContext context,
+    required bool connected,
+    required int deviceCount,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final bool hasHub = _cachedHubUid != null;
+    final Color connectionColor = connected
+        ? const Color(0xFF22A06B)
+        : const Color(0xFFD64545);
+
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(26),
+        gradient: LinearGradient(
+          begin: Alignment.topRight,
+          end: Alignment.bottomLeft,
+          colors: dark
+              ? const [Color(0xFF22262D), Color(0xFF14171C)]
+              : [colorScheme.primaryContainer, colorScheme.surface],
         ),
-        backgroundColor: themeProvider.isDarkMode
-            ? Colors.grey[900]
-            : Colors.amber[700],
-        actions: [
-          IconButton(
-            icon: Icon(
-              Icons.send,
-              color: Colors.white,
-              size: isTablet ? 28 : 24,
-            ),
-            tooltip: 'گیرنده با واسطه',
-            onPressed: _startReceiving,
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.call_received,
-              color: Colors.white,
-              size: isTablet ? 28 : 24,
-            ),
-            tooltip: 'فرستنده',
-            onPressed: _sendTransCommand,
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.restore_from_trash,
-              color: Colors.white,
-              size: isTablet ? 28 : 24,
-            ),
-            tooltip: 'پاک کردن',
-            onPressed: _sendClearCommand,
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.add_circle_outline,
-              color: Colors.white,
-              size: isTablet ? 28 : 24,
-            ),
-            tooltip: 'افزودن دستی دستگاه',
-            onPressed: _showAddDeviceDialog,
+        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.65)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(dark ? 0.22 : 0.06),
+            blurRadius: 24,
+            offset: const Offset(0, 10),
           ),
         ],
       ),
-      body: SafeArea(
-        child: deviceProvider.getDevices(widget.itemName).isEmpty
-            ? Center(
-                child: AnimatedOpacity(
-                  opacity: 1.0,
-                  duration: const Duration(milliseconds: 500),
-                  child: Container(
-                    padding: const EdgeInsets.all(24.0),
-                    decoration: BoxDecoration(
-                      color: themeProvider.isDarkMode
-                          ? Colors.grey[850]
-                          : Colors.grey[200],
-                      borderRadius: BorderRadius.circular(16.0),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Colors.black12,
-                          blurRadius: 8.0,
-                          offset: Offset(0, 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 50,
+                height: 50,
+                decoration: BoxDecoration(
+                  color: colorScheme.primary.withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Icon(
+                  Icons.meeting_room_rounded,
+                  color: colorScheme.primary,
+                  size: 28,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.itemName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: 'iransans',
+                        fontSize: 20,
+                        fontWeight: FontWeight.w900,
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'مدیریت دستگاه‌های این فضا',
+                      style: TextStyle(
+                        fontFamily: 'iransans',
+                        fontSize: 12,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: connectionColor.withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: connectionColor.withOpacity(0.30)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: connectionColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      connected ? 'متصل' : 'قطع',
+                      style: TextStyle(
+                        fontFamily: 'iransans',
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: connectionColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _OverviewChip(
+                icon: Icons.devices_rounded,
+                label: '$deviceCount دستگاه در اتاق',
+              ),
+              _OverviewChip(
+                icon: Icons.storage_rounded,
+                label: 'ظرفیت هاب: $_maxVasile UID',
+              ),
+              _OverviewChip(
+                icon: hasHub
+                    ? Icons.verified_rounded
+                    : Icons.info_outline_rounded,
+                label: hasHub
+                    ? 'UID هاب: $_cachedHubUid'
+                    : 'UID هاب هنوز شناسایی نشده',
+              ),
+            ],
+          ),
+          if (_isHubBusy) ...[
+            const SizedBox(height: 16),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: const LinearProgressIndicator(minHeight: 5),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _busyStatusText(),
+              style: TextStyle(
+                fontFamily: 'iransans',
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQuickActions(BuildContext context) {
+    final bool disabled = _isLearning || _isReceiving || _isTransmitting;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final int columns = constraints.maxWidth >= 850
+            ? 4
+            : constraints.maxWidth >= 520
+            ? 2
+            : 2;
+        final double gap = 10;
+        final double itemWidth =
+            (constraints.maxWidth - gap * (columns - 1)) / columns;
+
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            SizedBox(
+              width: itemWidth,
+              child: _QuickActionCard(
+                icon: Icons.radar_rounded,
+                title: 'Learn دستگاه',
+                subtitle: 'Hub ابتدا دریافت می‌کند',
+                emphasized: true,
+                loading: _isLearning,
+                onTap: disabled ? null : _sendLearnCommand,
+              ),
+            ),
+            SizedBox(
+              width: itemWidth,
+              child: _QuickActionCard(
+                icon: Icons.wifi_tethering_rounded,
+                title: 'Learn کلید',
+                subtitle: 'بعد از Learn فیزیکی / Trans',
+                loading: _isTransmitting,
+                onTap: disabled ? null : _sendTransCommand,
+              ),
+            ),
+            SizedBox(
+              width: itemWidth,
+              child: _QuickActionCard(
+                icon: Icons.list_alt_rounded,
+                title: 'لیست هاب',
+                subtitle: 'UIDهای ذخیره‌شده',
+                loading: _isRequestingHubList,
+                onTap: _isRequestingHubList
+                    ? null
+                    : () => _requestHubDeviceList(showResult: true),
+              ),
+            ),
+            SizedBox(
+              width: itemWidth,
+              child: _QuickActionCard(
+                icon: Icons.add_box_outlined,
+                title: 'افزودن دستی',
+                subtitle: 'ثبت UID و نوع دستگاه',
+                onTap: disabled ? null : _showAddDeviceDialog,
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildEmptyState(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.fromLTRB(22, 30, 22, 26),
+      decoration: BoxDecoration(
+        color: colorScheme.surface,
+        borderRadius: BorderRadius.circular(26),
+        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.7)),
+      ),
+      child: Column(
+        children: [
+          Container(
+            width: 82,
+            height: 82,
+            decoration: BoxDecoration(
+              color: colorScheme.primary.withOpacity(0.10),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.devices_other_rounded,
+              size: 40,
+              color: colorScheme.primary,
+            ),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'هنوز دستگاهی در ${widget.itemName} نیست',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontFamily: 'iransans',
+              fontSize: 17,
+              fontWeight: FontWeight.w900,
+              color: colorScheme.onSurface,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'برای دستگاه‌هایی که خودشان پیام Learn می‌فرستند «Learn دستگاه» را بزن؛ برای کلیدهای دارای Learn فیزیکی، ابتدا کلید را Learn کن و سپس «Learn کلید» را بزن.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontFamily: 'iransans',
+              fontSize: 12,
+              height: 1.9,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 20),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              FilledButton.icon(
+                onPressed: _isHubBusy ? null : _sendLearnCommand,
+                icon: const Icon(Icons.radar_rounded),
+                label: const Text('Learn دستگاه'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _isHubBusy ? null : _sendTransCommand,
+                icon: const Icon(Icons.wifi_tethering_rounded),
+                label: const Text('Learn کلید'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDeviceCard(BuildContext context, Map<String, String> device) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final String deviceInfo = device['deviceInfo'] ?? '';
+    final Color accent = _deviceAccent(context, deviceInfo);
+    final String name = device['name'] ?? 'دستگاه';
+    final String id = device['deviceId'] ?? '-';
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => _openDevice(device),
+        borderRadius: BorderRadius.circular(24),
+        child: Ink(
+          decoration: BoxDecoration(
+            color: colorScheme.surface,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: colorScheme.outlineVariant.withOpacity(0.65),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(dark ? 0.20 : 0.055),
+                blurRadius: 18,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(13),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: accent.withOpacity(0.12),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        _deviceIcon(deviceInfo),
+                        color: accent,
+                        size: 21,
+                      ),
+                    ),
+                    const Spacer(),
+                    PopupMenuButton<String>(
+                      tooltip: 'گزینه‌های دستگاه',
+                      icon: Icon(
+                        Icons.more_horiz_rounded,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                      onSelected: (value) {
+                        if (value == 'delete') {
+                          _showDeleteDeviceDialog(id, name);
+                        }
+                      },
+                      itemBuilder: (context) => const [
+                        PopupMenuItem<String>(
+                          value: 'delete',
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.delete_outline_rounded,
+                                color: Colors.red,
+                              ),
+                              SizedBox(width: 8),
+                              Text('حذف دستگاه'),
+                            ],
+                          ),
                         ),
                       ],
                     ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.device_unknown,
-                          size: 60,
-                          color: themeProvider.isDarkMode
-                              ? Colors.yellow[300]
-                              : Colors.yellow[800],
+                  ],
+                ),
+                const SizedBox(height: 7),
+                Expanded(
+                  child: Center(
+                    child: Container(
+                      constraints: const BoxConstraints(
+                        maxHeight: 82,
+                        maxWidth: 92,
+                      ),
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: accent.withOpacity(dark ? 0.08 : 0.055),
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      child: Image.asset(
+                        device['image'] ?? 'assets/unknown-device.jpg',
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Icon(
+                          _deviceIcon(deviceInfo),
+                          size: 42,
+                          color: accent,
                         ),
-                        const SizedBox(height: 16.0),
-                        Text(
-                          "هیچ دستگاهی یافت نشد",
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
-                            color: themeProvider.isDarkMode
-                                ? Colors.yellow[300]
-                                : Colors.yellow[800],
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 8.0),
-                        Text(
-                          "لطفاً دستگاه را متصل کنید یا دوباره تلاش کنید",
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: themeProvider.isDarkMode
-                                ? Colors.grey[500]
-                                : Colors.grey[700],
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              )
-            : GridView.builder(
-                padding: EdgeInsets.all(isTablet ? 20.0 : 16.0),
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: _getCrossAxisCount(context),
-                  crossAxisSpacing: isTablet ? 16.0 : 12.0,
-                  mainAxisSpacing: isTablet ? 16.0 : 12.0,
-                  childAspectRatio: _getChildAspectRatio(context),
+                const SizedBox(height: 10),
+                Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.start,
+                  style: TextStyle(
+                    fontFamily: 'iransans',
+                    fontSize: 14,
+                    fontWeight: FontWeight.w900,
+                    color: colorScheme.onSurface,
+                  ),
                 ),
-                itemCount: deviceProvider.getDevices(widget.itemName).length,
-                itemBuilder: (context, index) {
-                  final device = deviceProvider.getDevices(
-                    widget.itemName,
-                  )[index];
-                  return Stack(
-                    children: [
-                      GestureDetector(
-                        onTap: () {
-                          if (device["deviceInfo"] == "12") {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => MotionPage(
-                                  deviceName: device["name"]!,
-                                  deviceId: device["deviceId"]!,
-                                ),
-                              ),
-                            );
-                          } else if (device["deviceInfo"] == "5") {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => HeadLamp(
-                                  deviceId: device["deviceId"]!,
-                                  itemName: widget.itemName,
-                                  deviceInfo: device["deviceInfo"]!,
-                                ),
-                              ),
-                            );
-                          } else if (device["deviceInfo"] == "13") {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) =>
-                                    SmokePage(deviceName: device["name"]!),
-                              ),
-                            );
-                          } else if (device["deviceInfo"] == "14") {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => DoorsWindowsPage(
-                                  deviceName: device["name"]!,
-                                ),
-                              ),
-                            );
-                          } else if (device["deviceInfo"] == "11") {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => TemperatureAndHumidity(
-                                  deviceName: device["name"]!,
-                                  deviceId: device["deviceId"]!,
-                                ),
-                              ),
-                            );
-                          } else if ([
-                            "5",
-                            "9",
-                            "7",
-                          ].contains(device["deviceInfo"])) {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => ManageDevice(
-                                  deviceId: device["deviceId"]!,
-                                  itemName: widget.itemName,
-                                  deviceInfo: device["deviceInfo"]!,
-                                ),
-                              ),
-                            );
-                          } else {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => ManageDevice(
-                                  deviceId: device["deviceId"]!,
-                                  itemName: widget.itemName,
-                                  deviceInfo: device["deviceInfo"]!,
-                                ),
-                              ),
-                            );
-                          }
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          child: Card(
-                            elevation: themeProvider.isDarkMode ? 8.0 : 6.0,
-                            shadowColor: themeProvider.isDarkMode
-                                ? Colors.black54
-                                : Colors.grey.withOpacity(0.3),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(
-                                isTablet ? 20.0 : 16.0,
-                              ),
-                              side: BorderSide(
-                                color: themeProvider.isDarkMode
-                                    ? Colors.grey[700]!
-                                    : Colors.grey[300]!,
-                                width: 0.5,
-                              ),
-                            ),
-                            color: themeProvider.isDarkMode
-                                ? Colors.grey[850]
-                                : Colors.white,
-                            child: Container(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: isTablet ? 16 : 12,
-                                vertical: isTablet ? 20 : 16,
-                              ),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                crossAxisAlignment: CrossAxisAlignment.center,
-                                children: [
-                                  Container(
-                                    height: isTablet ? 100 : 70,
-                                    width: isTablet ? 100 : 70,
-                                    padding: const EdgeInsets.all(8),
-                                    decoration: BoxDecoration(
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.grey[800]
-                                          : Colors.grey[100],
-                                      borderRadius: BorderRadius.circular(
-                                        isTablet ? 16 : 12,
-                                      ),
-                                      border: Border.all(
-                                        color: themeProvider.isDarkMode
-                                            ? Colors.grey[600]!
-                                            : Colors.grey[300]!,
-                                        width: 1,
-                                      ),
-                                    ),
-                                    child: Image.asset(
-                                      device["image"]!,
-                                      fit: BoxFit.contain,
-                                      errorBuilder:
-                                          (context, error, stackTrace) {
-                                            return Icon(
-                                              Icons.device_unknown,
-                                              size: isTablet ? 50 : 35,
-                                              color: themeProvider.isDarkMode
-                                                  ? Colors.grey[500]
-                                                  : Colors.grey[600],
-                                            );
-                                          },
-                                    ),
-                                  ),
-                                  SizedBox(height: isTablet ? 16.0 : 12.0),
-                                  Container(
-                                    width: double.infinity,
-                                    child: Text(
-                                      device["name"]!,
-                                      style: TextStyle(
-                                        fontSize: isTablet ? 18 : 14,
-                                        fontWeight: FontWeight.bold,
-                                        color: themeProvider.isDarkMode
-                                            ? Colors.grey[100]
-                                            : Colors.grey[800],
-                                        height: 1.2,
-                                      ),
-                                      textAlign: TextAlign.center,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  SizedBox(height: isTablet ? 8.0 : 6.0),
-                                  Container(
-                                    padding: EdgeInsets.symmetric(
-                                      horizontal: isTablet ? 12 : 8,
-                                      vertical: isTablet ? 6 : 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: themeProvider.isDarkMode
-                                          ? Colors.amber[800]?.withOpacity(0.2)
-                                          : Colors.amber[100],
-                                      borderRadius: BorderRadius.circular(
-                                        isTablet ? 12 : 8,
-                                      ),
-                                      border: Border.all(
-                                        color: themeProvider.isDarkMode
-                                            ? Colors.amber[600]!
-                                            : Colors.amber[300]!,
-                                        width: 1,
-                                      ),
-                                    ),
-                                    child: Text(
-                                      "ID: ${device["deviceId"]!}",
-                                      style: TextStyle(
-                                        fontSize: isTablet ? 13 : 11,
-                                        fontWeight: FontWeight.w600,
-                                        color: themeProvider.isDarkMode
-                                            ? Colors.amber[300]
-                                            : Colors.amber[800],
-                                        letterSpacing: 0.5,
-                                      ),
-                                      textAlign: TextAlign.center,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                const SizedBox(height: 7),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withOpacity(0.10),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          'UID: $id',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: 'iransans',
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            color: accent,
                           ),
                         ),
                       ),
-                      Positioned(
-                        top: isTablet ? 12 : 8,
-                        right: isTablet ? 12 : 8,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(
-                              isTablet ? 12 : 8,
-                            ),
-                          ),
-                          child: IconButton(
-                            icon: Icon(
-                              Icons.close_rounded,
-                              color: Colors.red[600],
-                              size: isTablet ? 23 : 20,
-                            ),
-                            onPressed: () => _showDeleteDeviceDialog(
-                              device["deviceId"]!,
-                              device["name"]!,
-                            ),
-                            padding: EdgeInsets.all(isTablet ? 8 : 4),
-                            tooltip: 'حذف دستگاه',
-                          ),
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _isLearning || _isReceiving || _isTransmitting
-            ? null
-            : _sendLearnCommand,
-        backgroundColor: _isLearning || _isReceiving || _isTransmitting
-            ? Colors.grey
-            : Colors.amber,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12.0),
+                    ),
+                    const SizedBox(width: 7),
+                    Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      size: 14,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         ),
-        label: Row(
-          children: [
-            if (_isLearning || _isTransmitting)
-              const SizedBox(
-                width: 16,
-                height: 16,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  valueColor: AlwaysStoppedAnimation<Color>(Colors.black),
+      ),
+    );
+  }
+
+  Future<void> _showMoreActionsSheet() async {
+    if (!mounted) return;
+    final colorScheme = Theme.of(context).colorScheme;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheetContext) {
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'ابزارهای بیشتر',
+                  style: TextStyle(
+                    fontFamily: 'iransans',
+                    fontSize: 18,
+                    fontWeight: FontWeight.w900,
+                    color: colorScheme.onSurface,
+                  ),
                 ),
-              ),
-            const SizedBox(width: 8),
+                const SizedBox(height: 10),
+                ListTile(
+                  leading: const Icon(Icons.mark_email_unread_outlined),
+                  title: const Text('دریافت پیام‌ها برای ۱ دقیقه'),
+                  subtitle: const Text('برای بررسی پیام‌های دریافتی دستگاه‌ها'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _startReceiving();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.add_circle_outline_rounded),
+                  title: const Text('افزودن دستی دستگاه'),
+                  subtitle: const Text('UID و نوع دستگاه را دستی وارد کن'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _showAddDeviceDialog();
+                  },
+                ),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(
+                    Icons.delete_sweep_outlined,
+                    color: Colors.red,
+                  ),
+                  title: const Text(
+                    'پاک کردن همه دستگاه‌های هاب',
+                    style: TextStyle(
+                      color: Colors.red,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'این عملیات روی همه Roomها اثر می‌گذارد',
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _sendClearCommand();
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connectionProvider = Provider.of<ConnectionProvider>(context);
+    final deviceProvider = Provider.of<DeviceProvider>(context);
+    final themeProvider = Provider.of<ThemeProvider>(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final devices = deviceProvider.getDevices(widget.itemName);
+    final double width = MediaQuery.of(context).size.width;
+    final bool isWide = width >= 700;
+
+    return Scaffold(
+      backgroundColor: themeProvider.isDarkMode
+          ? const Color(0xFF0D1117)
+          : const Color(0xFFF6F8FA),
+      appBar: AppBar(
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        backgroundColor: Colors.transparent,
+        foregroundColor: colorScheme.onSurface,
+        titleSpacing: 8,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
             Text(
-              _isTransmitting
-                  ? "در حال Trans..."
-                  : (_isLearning ? "در حال شناسایی..." : "افزودن دستگاه"),
+              widget.itemName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-                color: Colors.black,
+                fontFamily: 'iransans',
+                fontSize: 18,
+                fontWeight: FontWeight.w900,
+              ),
+            ),
+            Text(
+              '${devices.length} دستگاه',
+              style: TextStyle(
+                fontFamily: 'iransans',
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: colorScheme.onSurfaceVariant,
               ),
             ),
           ],
         ),
-        icon: Icon(
-          _isLearning || _isTransmitting ? Icons.hourglass_empty : Icons.add,
-          color: Colors.black,
+        actions: [
+          IconButton(
+            tooltip: themeProvider.isDarkMode ? 'حالت روشن' : 'حالت تاریک',
+            onPressed: _toggleDarkMode,
+            icon: Icon(
+              themeProvider.isDarkMode
+                  ? Icons.light_mode_rounded
+                  : Icons.dark_mode_rounded,
+            ),
+          ),
+          IconButton(
+            tooltip: 'ابزارهای بیشتر',
+            onPressed: _showMoreActionsSheet,
+            icon: const Icon(Icons.more_vert_rounded),
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
+      body: SafeArea(
+        child: RefreshIndicator(
+          onRefresh: _refreshRoom,
+          child: CustomScrollView(
+            physics: const AlwaysScrollableScrollPhysics(
+              parent: BouncingScrollPhysics(),
+            ),
+            slivers: [
+              SliverToBoxAdapter(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1180),
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        isWide ? 24 : 14,
+                        8,
+                        isWide ? 24 : 14,
+                        0,
+                      ),
+                      child: _buildOverviewCard(
+                        context: context,
+                        connected: connectionProvider.isConnected,
+                        deviceCount: devices.length,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1180),
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        isWide ? 24 : 14,
+                        16,
+                        isWide ? 24 : 14,
+                        0,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Text(
+                                'دسترسی سریع',
+                                style: TextStyle(
+                                  fontFamily: 'iransans',
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w900,
+                                  color: colorScheme.onSurface,
+                                ),
+                              ),
+                              const Spacer(),
+                              if (!connectionProvider.isConnected)
+                                Text(
+                                  'هاب متصل نیست',
+                                  style: TextStyle(
+                                    fontFamily: 'iransans',
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: colorScheme.error,
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          _buildQuickActions(context),
+                          const SizedBox(height: 22),
+                          Row(
+                            children: [
+                              Text(
+                                'دستگاه‌های ${widget.itemName}',
+                                style: TextStyle(
+                                  fontFamily: 'iransans',
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w900,
+                                  color: colorScheme.onSurface,
+                                ),
+                              ),
+                              const Spacer(),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: colorScheme.primary.withOpacity(0.10),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '${devices.length}',
+                                  style: TextStyle(
+                                    fontFamily: 'iransans',
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w900,
+                                    color: colorScheme.primary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (devices.isEmpty)
+                SliverToBoxAdapter(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 720),
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          isWide ? 24 : 14,
+                          12,
+                          isWide ? 24 : 14,
+                          110,
+                        ),
+                        child: _buildEmptyState(context),
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    isWide ? 24 : 14,
+                    12,
+                    isWide ? 24 : 14,
+                    110,
+                  ),
+                  sliver: SliverGrid(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) =>
+                          _buildDeviceCard(context, devices[index]),
+                      childCount: devices.length,
+                    ),
+                    gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: isWide ? 280 : 230,
+                      mainAxisSpacing: 12,
+                      crossAxisSpacing: 12,
+                      childAspectRatio: isWide ? 0.96 : 0.82,
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
-        elevation: 6,
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _isHubBusy ? null : _sendLearnCommand,
+        tooltip: 'افزودن دستگاه با Learn RX',
+        icon: _isLearning
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.add_rounded),
+        label: Text(
+          _isLearning ? 'در حال Learn...' : 'افزودن دستگاه',
+          style: const TextStyle(
+            fontFamily: 'iransans',
+            fontWeight: FontWeight.w900,
+          ),
+        ),
       ),
       floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
     );
@@ -1544,5 +2549,146 @@ class _TabScreenState extends State<TabScreen> with WidgetsBindingObserver {
     if (width > 1200) return 0.85; // for desktop
     if (width > 600) return 0.9; // for tablet
     return 1.0; // for mobile
+  }
+}
+
+class _OverviewChip extends StatelessWidget {
+  final IconData icon;
+  final String label;
+
+  const _OverviewChip({required this.icon, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: colorScheme.surface.withOpacity(0.72),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.65)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 16, color: colorScheme.primary),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: TextStyle(
+              fontFamily: 'iransans',
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuickActionCard extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback? onTap;
+  final bool emphasized;
+  final bool loading;
+
+  const _QuickActionCard({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+    this.emphasized = false,
+    this.loading = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final bool enabled = onTap != null;
+    final Color accent = emphasized
+        ? colorScheme.primary
+        : colorScheme.onSurfaceVariant;
+
+    return Opacity(
+      opacity: enabled ? 1 : 0.55,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(20),
+          child: Ink(
+            padding: const EdgeInsets.all(13),
+            decoration: BoxDecoration(
+              color: emphasized
+                  ? colorScheme.primary.withOpacity(0.10)
+                  : colorScheme.surface,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: emphasized
+                    ? colorScheme.primary.withOpacity(0.28)
+                    : colorScheme.outlineVariant.withOpacity(0.70),
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: accent.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: loading
+                      ? Padding(
+                          padding: const EdgeInsets.all(11),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: accent,
+                          ),
+                        )
+                      : Icon(icon, color: accent, size: 23),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'iransans',
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w900,
+                          color: colorScheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'iransans',
+                          fontSize: 9.5,
+                          height: 1.35,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

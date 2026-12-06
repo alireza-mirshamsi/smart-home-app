@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_serial_communication/flutter_serial_communication.dart';
 import 'package:flutter_serial_communication/models/device_info.dart';
 import 'package:provider/provider.dart';
+
 import 'package:topaz/providers/connection_provider.dart';
 import 'package:topaz/providers/device_provider.dart';
 import 'package:topaz/providers/theme_provider.dart';
@@ -15,496 +19,220 @@ class HeadLamp extends StatefulWidget {
   final String deviceInfo;
 
   const HeadLamp({
+    super.key,
     required this.deviceId,
     required this.itemName,
     required this.deviceInfo,
   });
 
   @override
-  _HeadLampState createState() => _HeadLampState();
+  State<HeadLamp> createState() => _HeadLampState();
 }
 
 class _HeadLampState extends State<HeadLamp> {
-  List mySmartDevices = [];
-  bool _isSending = false;
   final SerialService _serialService = SerialService();
-  final _flutterSerialCommunicationPlugin = FlutterSerialCommunication();
-  List<int> receivedBytesBuffer = [];
+  final _serial = FlutterSerialCommunication();
+
+  StreamSubscription? _subscription;
+
+  String _buffer = '';
+  bool _sending = false;
+
+  List mySmartDevices = [];
   List<String> receivedMessages = [];
   List<String> sentMessages = [];
 
   @override
   void initState() {
     super.initState();
-    _initialize();
+    _init();
   }
 
-  Future<void> _initialize() async {
+  Future<void> _init() async {
     await _reconnectIfNeeded();
 
-    final deviceProvider = Provider.of<DeviceProvider>(context, listen: false);
-    await deviceProvider.loadButtonStatesFromHive(widget.deviceId);
-    await deviceProvider.loadPacketNumbersFromHive(widget.deviceId);
-    _updateSmartDevices(deviceProvider);
-    _setupSerialListener();
+    final provider = Provider.of<DeviceProvider>(context, listen: false);
+    await provider.loadButtonStatesFromHive(widget.deviceId);
+    await provider.loadPacketNumbersFromHive(widget.deviceId);
+
+    _updateDevices(provider);
+    _listenSerial();
   }
 
-  void _updateSmartDevices(DeviceProvider deviceProvider) {
-    final device = deviceProvider.getDeviceById(
-      widget.deviceId,
-      widget.itemName,
-    );
-    if (device.isNotEmpty) {
-      int poleCount = int.parse(device["poleCount"] ?? "1");
-      setState(() {
-        mySmartDevices = List.generate(
-          poleCount,
-          (index) => [
-            "تاچ ${index + 1}",
-            "assets/lightbulb.png",
-            (deviceProvider.getButtonStates(widget.deviceId)[index + 1] ??
-                    "0") ==
-                "1",
-          ],
-        );
-      });
-    }
+  void _updateDevices(DeviceProvider provider) {
+    final device = provider.getDeviceById(widget.deviceId, widget.itemName);
+
+    if (device.isEmpty) return;
+
+    final count = int.tryParse(device['poleCount']?.toString() ?? '1') ?? 1;
+
+    setState(() {
+      mySmartDevices = List.generate(
+        count,
+        (i) => [
+          'تاچ ${i + 1}',
+          'assets/lightbulb.png',
+          (provider.getButtonStates(widget.deviceId)[i + 1] ?? '0') == '1',
+        ],
+      );
+    });
   }
 
-  void _setupSerialListener() {
-    _flutterSerialCommunicationPlugin
+  void _listenSerial() {
+    _subscription?.cancel();
+
+    _subscription = _serial
         .getSerialMessageListener()
         .receiveBroadcastStream()
         .listen((event) {
-          receivedBytesBuffer.addAll(event); // Add incoming bytes to buffer
+          try {
+            _buffer += utf8.decode(List<int>.from(event), allowMalformed: true);
 
-          // Check for end of message (e.g., #...F)
-          int endIndex = -1;
-          for (int i = 0; i < receivedBytesBuffer.length; i++) {
-            if (receivedBytesBuffer[i] == 0x46) {
-              // ASCII code for 'F'
-              int startIndex = -1;
-              for (int j = i - 1; j >= 0; j--) {
-                if (receivedBytesBuffer[j] == 0x23) {
-                  // ASCII code for '#'
-                  startIndex = j;
-                  endIndex = i;
-                  break;
-                }
+            while (true) {
+              final s = _buffer.indexOf('{');
+              final e = _buffer.indexOf('}', s + 1);
+
+              if (s < 0 || e < 0) break;
+
+              final msg = _buffer.substring(s, e + 1);
+              _buffer = _buffer.substring(e + 1);
+
+              receivedMessages.add(msg);
+              if (receivedMessages.length > 10) {
+                receivedMessages.removeAt(0);
               }
-              if (startIndex != -1) break;
-            }
-          }
 
-          if (endIndex != -1) {
-            List<int> completeMessageBytes = receivedBytesBuffer.sublist(
-              0,
-              endIndex + 1,
-            );
-            String message;
-            try {
-              message = utf8.decode(completeMessageBytes); // Decode using UTF-8
-            } catch (e) {
-              message = "Error decoding: $e"; // Handle decoding errors
+              _processReceivedMessage(msg);
             }
 
-            receivedBytesBuffer.removeRange(
-              0,
-              endIndex + 1,
-            ); // Clear the processed message from buffer
-
-            message = message.trim(); // Remove whitespace and line endings
-
-            setState(() {
-              receivedMessages.add(message);
-              _processReceivedMessage(message);
-            });
-            debugPrint("Received From Native: $message");
-          }
+            if (mounted) setState(() {});
+          } catch (_) {}
         });
   }
 
   void _processReceivedMessage(String message) {
-    RegExp regex = RegExp(r"#(\d+)A(\d+)B(\d+)C(\d+)D([^E]+)E(\d+)F");
-    Match? match = regex.firstMatch(message);
-    if (match != null && match.group(4) == widget.deviceId) {
-      String stateString = match.group(1)!;
-      // Convert stateString to binary
-      String binaryState = int.parse(
-        stateString,
-      ).toRadixString(2).padLeft(8, '0');
-      debugPrint("پیام پردازش شد: وضعیت تاچ‌ها (باینری) $binaryState");
+    try {
+      final data = jsonDecode(message);
 
-      Provider.of<DeviceProvider>(
-        context,
-        listen: false,
-      ).updateButtonStatesFromString(widget.deviceId, binaryState);
+      if (data['mode'].toString() != '5') return;
+      if (data['uid'].toString() != widget.deviceId) return;
 
-      setState(() {
-        final deviceProvider = Provider.of<DeviceProvider>(
-          context,
-          listen: false,
-        );
-        for (int i = 0; i < mySmartDevices.length; i++) {
-          mySmartDevices[i][2] =
-              (deviceProvider.getButtonStates(widget.deviceId)[i + 1] ?? "0") ==
-              "1";
-        }
-      });
-    } else {
-      debugPrint("پیام نامعتبر یا deviceId مطابقت ندارد: $message");
+      final value = int.tryParse(data['ON_OFF'].toString()) ?? 0;
+
+      final state = value == 1 ? '1' : '0';
+
+      final provider = Provider.of<DeviceProvider>(context, listen: false);
+
+      provider.updateButtonState(widget.deviceId, 1, state);
+
+      if (mounted) {
+        setState(() {
+          if (mySmartDevices.isNotEmpty) {
+            mySmartDevices[0][2] = value == 1;
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint('HeadLamp JSON Error $e');
     }
   }
 
-  Future<void> _toggleCommand(int relayNumber, bool newValue) async {
-    if (_isSending) {
-      debugPrint("ارسال دستور در حال انجام است، لطفاً منتظر بمانید...");
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("ارسال دستور در حال انجام است")),
-      );
-      return;
-    }
+  Future<void> _toggleCommand(int relay, bool on) async {
+    if (_sending) return;
 
-    final connectionProvider = Provider.of<ConnectionProvider>(
-      context,
-      listen: false,
-    );
-    if (!connectionProvider.isConnected) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("لطفاً ابتدا دستگاه را متصل کنید")),
-      );
-      await _reconnectIfNeeded();
-      if (!connectionProvider.isConnected) return;
-    }
+    final provider = Provider.of<DeviceProvider>(context, listen: false);
 
-    setState(() {
-      _isSending = true;
-    });
+    setState(() => _sending = true);
 
     try {
-      final deviceProvider = Provider.of<DeviceProvider>(
-        context,
-        listen: false,
-      );
-      int lastPacketNumber = deviceProvider.getLastPacketNumber(
-        widget.deviceId,
-        relayNumber,
-      );
-      int newPacketNumber = (lastPacketNumber + 1) % 10000;
+      final last = provider.getLastPacketNumber(widget.deviceId, relay);
 
-      String command =
-          "#${newValue ? '1' : '0'}A${relayNumber}B7C7D${widget.deviceId}E${newPacketNumber}F\n";
-      debugPrint("دستور ارسالی: $command");
+      final packetId = (last + 1) & 0xff;
 
-      bool isMessageSent = await _serialService
-          .write(command)
-          .timeout(
-            const Duration(seconds: 5),
-            onTimeout: () {
-              debugPrint("مهلت زمانی ارسال دستور به پایان رسید.");
-              return false;
-            },
-          );
+      final uid = int.parse(widget.deviceId);
 
-      if (isMessageSent) {
-        debugPrint("دستور با موفقیت ارسال شد");
-        deviceProvider.updateLastPacketNumber(
-          widget.deviceId,
-          relayNumber,
-          newPacketNumber,
-        );
-        setState(() {
-          sentMessages.add(command.trim());
-          if (sentMessages.length > 10) sentMessages.removeAt(0);
-          deviceProvider.updateButtonState(
-            widget.deviceId,
-            relayNumber,
-            newValue ? "1" : "0",
-          );
-          mySmartDevices[relayNumber - 1][2] = newValue;
-        });
-      } else {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text("ارسال دستور ناموفق بود")));
-      }
-    } catch (e) {
-      debugPrint("خطای غیرمنتظره در ارسال دستور: $e");
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text("خطای غیرمنتظره: $e")));
-    } finally {
+      final packet = List<int>.filled(30, 0);
+
+      packet[0] = 7;
+      packet[1] = 5; // Sarlampi
+      packet[4] = (uid >> 8) & 0xff;
+      packet[5] = uid & 0xff;
+      packet[6] = packetId;
+      packet[7] = 0x23;
+      packet[8] = 0;
+      packet[9] = 5; // mode Sarlampi
+      packet[10] = 0;
+      packet[11] = relay;
+      packet[12] = 0;
+      packet[13] = on ? 1 : 0;
+
+      final bytes = Uint8List.fromList([...packet, 0x0A, 0x0D]);
+
+      await _serialService.writeBytes(bytes);
+
+      provider.updateLastPacketNumber(widget.deviceId, relay, packetId);
+
+      provider.updateButtonState(widget.deviceId, relay, on ? '1' : '0');
+
       setState(() {
-        _isSending = false;
+        sentMessages.add(
+          bytes.map((e) => e.toRadixString(16).padLeft(2, '0')).join(' '),
+        );
+        if (sentMessages.length > 10) {
+          sentMessages.removeAt(0);
+        }
+        mySmartDevices[relay - 1][2] = on;
       });
+    } finally {
+      setState(() => _sending = false);
     }
   }
 
   Future<void> _reconnectIfNeeded() async {
-    final connectionProvider = Provider.of<ConnectionProvider>(
-      context,
-      listen: false,
-    );
-    if (!connectionProvider.isConnected) {
-      List<DeviceInfo> devices = await _serialService.getAvailableDevices();
+    final cp = Provider.of<ConnectionProvider>(context, listen: false);
+
+    if (!cp.isConnected) {
+      final devices = await _serialService.getAvailableDevices();
+
       if (devices.isNotEmpty) {
-        bool success = await _serialService.connect(devices.first, 115200);
-        connectionProvider.setConnectionStatus(success);
-        debugPrint("وضعیت اتصال: $success");
-        if (!success) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('اتصال به دستگاه ناموفق بود')),
-          );
-        }
-      } else {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('هیچ دستگاهی یافت نشد')));
+        final ok = await _serialService.connect(devices.first, 115200);
+        cp.setConnectionStatus(ok);
       }
     }
   }
 
   @override
+  void dispose() {
+    _subscription?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final themeProvider = Provider.of<ThemeProvider>(context);
-    final deviceProvider = Provider.of<DeviceProvider>(context);
-    _updateSmartDevices(deviceProvider);
+    final theme = Provider.of<ThemeProvider>(context);
 
-    final device = deviceProvider.getDeviceById(
-      widget.deviceId,
-      widget.itemName,
-    );
-    int poleCount = device.isNotEmpty
-        ? int.parse(device["poleCount"] ?? "1")
-        : 0;
+    final provider = Provider.of<DeviceProvider>(context);
 
-    if (poleCount == 0) {
-      return Scaffold(
-        backgroundColor: themeProvider.isDarkMode
-            ? Colors.black12
-            : Colors.grey[200],
-        appBar: AppBar(
-          title: Text("مدیریت دستگاه ${widget.deviceId}"),
-          backgroundColor: themeProvider.isDarkMode
-              ? Colors.grey[900]
-              : Colors.amber,
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back),
-            onPressed: () => Navigator.pop(context),
-          ),
-        ),
-        body: const Center(child: Text("دستگاهی برای نمایش وجود ندارد")),
-      );
-    }
+    _updateDevices(provider);
 
-    final double screenWidth = MediaQuery.of(context).size.width;
-    int crossAxisCount = screenWidth > 600 ? 4 : 2;
-    double childAspectRatio = screenWidth > 600 ? 1 / 1.5 : 1 / 1.3;
     return Scaffold(
-      appBar: AppBar(
-        title: Text("مدیریت دستگاه ${widget.deviceId}"),
-        backgroundColor: themeProvider.isDarkMode
-            ? Colors.grey[900]
-            : Colors.amber,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          onPressed: () => Navigator.pop(context),
+      appBar: AppBar(title: Text('مدیریت سرلامپی ${widget.deviceId}')),
+      body: GridView.builder(
+        padding: const EdgeInsets.all(16),
+        itemCount: mySmartDevices.length,
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 2,
         ),
-        actions: [
-          PopupMenuButton<String>(
-            icon: Icon(
-              themeProvider.isDarkMode ? Icons.light_mode : Icons.dark_mode,
-              color: Colors.white,
-            ),
-            onSelected: (String value) {
-              if (value == 'toggle_theme') {
-                Provider.of<ThemeProvider>(
-                  context,
-                  listen: false,
-                ).toggleTheme();
-              }
-            },
-            itemBuilder: (BuildContext context) => [
-              PopupMenuItem<String>(
-                value: 'toggle_theme',
-                child: Row(
-                  children: [
-                    Icon(
-                      themeProvider.isDarkMode
-                          ? Icons.light_mode
-                          : Icons.dark_mode,
-                      color: themeProvider.isDarkMode
-                          ? Colors.yellow[300]
-                          : Colors.yellow[800],
-                    ),
-                    SizedBox(width: 8),
-                    Text(themeProvider.isDarkMode ? 'حالت روشن' : 'حالت تاریک'),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(16.0),
-          child: ListView(
-            children: [
-              const SizedBox(height: 16.0),
-              Container(
-                padding: EdgeInsets.symmetric(
-                  horizontal: screenWidth > 600 ? 50 : 25,
-                  vertical: screenWidth > 600 ? 30 : 25,
-                ),
-                child: GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: mySmartDevices.length,
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: crossAxisCount,
-                    childAspectRatio: childAspectRatio,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                  ),
-                  itemBuilder: (context, index) {
-                    return SmartDeviceBox(
-                      key: Key('${widget.deviceId}_${index + 1}'),
-                      smartDeviceName: mySmartDevices[index][0],
-                      iconPath: mySmartDevices[index][1],
-                      powerOn: mySmartDevices[index][2],
-                      onChanged: (value) => _toggleCommand(index + 1, value),
-                      relayNumber: index + 1,
-                      deviceId: widget.deviceId,
-                    );
-                  },
-                ),
-              ),
-              const SizedBox(height: 20),
-              Container(
-                padding: const EdgeInsets.all(16.0),
-                decoration: BoxDecoration(
-                  color: themeProvider.isDarkMode
-                      ? Colors.grey[800]
-                      : Colors.grey[200],
-                  borderRadius: BorderRadius.circular(12.0),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.1),
-                      blurRadius: 8,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      "پیام‌های دریافتی:",
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: themeProvider.isDarkMode
-                            ? Colors.grey[200]
-                            : Colors.black87,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      height: 100,
-                      child: receivedMessages.isEmpty
-                          ? Text(
-                              "هیچ پیامی دریافت نشده است",
-                              style: TextStyle(
-                                fontSize: 16,
-                                color: themeProvider.isDarkMode
-                                    ? Colors.grey[400]
-                                    : Colors.black54,
-                              ),
-                            )
-                          : ListView.builder(
-                              itemCount: receivedMessages.length,
-                              itemBuilder: (context, index) {
-                                return Text(
-                                  receivedMessages[index],
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    color: themeProvider.isDarkMode
-                                        ? Colors.grey[400]
-                                        : Colors.black54,
-                                    height: 1.5,
-                                  ),
-                                );
-                              },
-                            ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 20),
-              Container(
-                padding: const EdgeInsets.all(16.0),
-                decoration: BoxDecoration(
-                  color: themeProvider.isDarkMode
-                      ? Colors.grey[800]
-                      : Colors.grey[200],
-                  borderRadius: BorderRadius.circular(12.0),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.1),
-                      blurRadius: 8,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      "پیام‌های ارسالی:",
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: themeProvider.isDarkMode
-                            ? Colors.grey[200]
-                            : Colors.black87,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      height: 100,
-                      child: sentMessages.isEmpty
-                          ? Text(
-                              "هیچ پیامی ارسال نشده است",
-                              style: TextStyle(
-                                fontSize: 16,
-                                color: themeProvider.isDarkMode
-                                    ? Colors.grey[400]
-                                    : Colors.black54,
-                              ),
-                            )
-                          : ListView.builder(
-                              itemCount: sentMessages.length,
-                              itemBuilder: (context, index) {
-                                return Text(
-                                  sentMessages[index],
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    color: themeProvider.isDarkMode
-                                        ? Colors.grey[400]
-                                        : Colors.black54,
-                                    height: 1.5,
-                                  ),
-                                );
-                              },
-                            ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
+        itemBuilder: (context, index) {
+          return SmartDeviceBox(
+            smartDeviceName: mySmartDevices[index][0],
+            iconPath: mySmartDevices[index][1],
+            powerOn: mySmartDevices[index][2],
+            relayNumber: index + 1,
+            deviceId: widget.deviceId,
+            onChanged: (v) => _toggleCommand(index + 1, v),
+          );
+        },
       ),
     );
   }
